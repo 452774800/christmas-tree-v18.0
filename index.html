@@ -4866,14 +4866,16 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
 /* ==========================================================================
    gesture.js — MediaPipe 手势操控（本地依赖优先，失败自动降级 / 自愈）
    P10 手势规则：
-     · 握拳保持 2 秒 → 聚合（TREE）；张开手掌保持 2 秒 → 散开（SCATTER）
+     · 握拳保持 1 秒 → 聚合（TREE）；张开手掌保持 1 秒 → 散开（SCATTER）
        —— 连续识别、中途改变或手部离开即取消；一次持续只执行一次
      · 双指（食指+中指）并拢：
          - 静止 → 打开当前礼物盒（不切换索引）
          - 向左/向右横滑 → 切到下一个礼物盒并自动打开
      · 非双指并拢的普通横向滑动 → 切到下一个礼物（不打开）
      · 礼物手势只在 SCATTER 散开页面中有效；动画/查看器/冷却期间锁定
-     · 保留原 MediaPipe 架构、预览、自愈重建、捏合重播、视差与原有挥手阈值
+     · 仅「OK 捏合」（拇指与食指指尖相接、其余三指伸直且稳定保持 0.6 秒）才重播；
+       普通张掌、双指、换手势过渡和手掌移动不触发重播
+     · 保留原 MediaPipe 架构、预览、自愈重建、视差与原有挥手阈值
    ========================================================================== */
 (function () {
   'use strict';
@@ -4894,14 +4896,15 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
   var visionMod = null, fileset = null, modelPath = null, delegation = 'CPU';
   var diag = { camera: false, model: '', frames: 0, hands: 0, errors: 0 };
   var lastKind = '';
-  var lastSwipe = 0, lastAction = null, pinchFrames = 0;
+  var lastSwipe = 0, lastAction = null;
+  var pinchState = { since: 0, lastAt: 0, ref: null, latch: false };
   var lastFrameAt = 0, lastTwoAt = 0;
   var holdProgress = 0, twoProgress = 0;
 
   /* P10 参数：保留原挥手参数（0.14 / 650ms / 950ms / 1.5x），新增持续确认与双指静止判定。
      距离类阈值均用「手腕(0)→中指 MCP(9)」的掌尺度归一化，并按视频宽高比修正 x 轴。 */
   var CFG = {
-    HOLD_MS: 2000,           /* 握拳 / 张开手掌连续保持时间 */
+    HOLD_MS: 1000,           /* 握拳 / 张开手掌连续保持时间（用户确认 1 秒） */
     FRAME_GAP_MS: 240,       /* 连续帧最大间隔，超过视为识别中断，重新计时 */
     WARMUP_MS: 800,          /* 模型 live 后预热，期间只检测不触发 */
     TWO_GAP_MAX: 0.48,       /* 食指(8)与中指(12)指尖距离 / 掌尺度 */
@@ -4915,11 +4918,17 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
     SWIPE_COOLDOWN_MS: 950,  /* 原滑动冷却 */
     SWIPE_STABLE_MS: 200,    /* 滑动后需稳定一段时间才重新武装 */
     SWIPE_STABLE_TOL: 0.030, /* 稳定窗口内允许位移（宽高比修正后） */
-    PINCH_COOL_MS: 2600      /* 原捏合重播冷却 */
+    PINCH_COOL_MS: 2600,     /* 原捏合重播冷却 */
+    PINCH_GAP_MAX: 0.34,     /* OK 捏合：拇指尖(4)与食指尖(8)距离 / 掌尺度 */
+    PINCH_HOLD_MS: 600,      /* OK 捏合需连续稳定保持时间；避免过渡/普通张掌误重播 */
+    PINCH_MOVE_TOL: 0.035    /* 捏合保持期间允许的手掌中心抖动（同静止容差尺度） */
   };
   var hold = { kind: '', since: 0, lastAt: 0, consumed: false };
   var two = { active: false, stillSince: 0, stillRef: null, latch: false };
   var swipe = { armed: true, lockUntil: 0, hist: [] };
+  function resetPinch() {
+    pinchState.since = 0; pinchState.lastAt = 0; pinchState.ref = null; pinchState.latch = false;
+  }
 
   function say(msg, ms) {
     if (!el.toast) return;
@@ -4993,9 +5002,12 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
       else if (hold.kind && !hold.consumed && hold.since) {
         var left = Math.max(0, (CFG.HOLD_MS - (now - hold.since)) / 1000);
         label = (hold.kind === 'fist' ? '握拳保持 ' : '张掌保持 ') + left.toFixed(1) + 's → ' + (hold.kind === 'fist' ? '聚合' : '散开');
-      } else label = previewKind === 'open' ? '张开手掌 · 保持 2 秒散开' :
-        (previewKind === 'fist' ? '握拳 · 保持 2 秒聚合' :
-          (previewKind === 'pinch' ? '捏合 → 重播' : '调整手势…'));
+      } else if (previewKind === 'pinch' && pinchState.since && !pinchState.latch) {
+        var pleft = Math.max(0, (CFG.PINCH_HOLD_MS - (now - pinchState.since)) / 1000);
+        label = 'OK 捏合保持 ' + pleft.toFixed(1) + 's → 重播';
+      } else label = previewKind === 'open' ? '张开手掌 · 保持 1 秒散开' :
+        (previewKind === 'fist' ? '握拳 · 保持 1 秒聚合' :
+          (previewKind === 'pinch' ? 'OK 捏合保持 0.6 秒 → 重播' : '调整手势…'));
       var head = state === 'live' ? '● ' : (state === 'loading' ? '… ' : '○ ');
       g.fillText(head + label + '  (' + previewOpen.toFixed(2) + ')', W / 2, H - 11);
       g.restore();
@@ -5014,6 +5026,7 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
   function resetTrackingState() {
     resetHold();
     resetTwoStill();
+    resetPinch();
     two.active = false;
     two.latch = false;
     swipe.armed = true;
@@ -5022,7 +5035,6 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
     lastTwoAt = 0;
     lastFrameAt = 0;
     lastSwipe = 0;
-    pinchFrames = 0;
     lastKind = '';   /* P10.2：手部丢失/中断后不保留旧滞回分类，避免恢复首帧用过期阈值 */
   }
 
@@ -5251,7 +5263,7 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
       lastFrameAt = 0;
       el.btn.classList.add('gesture-on');
       el.preview.classList.add('gesture-live');
-      say('手势已开启：握拳 / 张掌保持 2 秒 · 双指并拢静止开礼盒 · 双指横滑切下一个并打开', 5200);
+      say('手势已开启：握拳 / 张掌保持 1 秒 · 双指静止开礼盒 · 双指横滑切并开 · OK 捏合 0.6 秒重播', 5600);
       loop._running = false;
       if (!paused && !document.hidden) loop();
     }).catch(function (e) {
@@ -5323,8 +5335,10 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
     var fistKind = !extFlags[0] && !extFlags[1] && !extFlags[2] && !extFlags[3] &&
       ext < (lastKind === 'fist' ? 1.56 : 1.48);
 
-    /* 捏合重播：拇指与食指接近，至少两指伸展；放在双指/握拳之后 */
-    var pinchKind = !twoKind && !fistKind && pinch < 0.46 && extended >= 2 && ext > 1.25;
+    /* 捏合重播（仅明确的 OK 手势）：拇指与食指指尖相接，其余三指伸直；
+       放在双指/握拳之后；还需在状态机里连续稳定保持 PINCH_HOLD_MS 才触发 */
+    var pinchKind = !twoKind && !fistKind && pinch < CFG.PINCH_GAP_MAX &&
+      extFlags[1] && extFlags[2] && extFlags[3] && ext > 1.25;
 
     /* 张开手掌：至少 3 指伸展（原版 extended>=2 会把双指 V 字误判成张掌），且平均伸展度高 */
     var openKind = !twoKind && !fistKind && !pinchKind && extended >= 3 && ext > 1.52;
@@ -5386,14 +5400,14 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
     var cur = treeMode();
     if (kind === 'fist') {
       if (cur !== 'TREE') {
-        var okFist = commit('TREE', '握拳持续 2 秒 · 星辰聚合');
+        var okFist = commit('TREE', '握拳持续 1 秒 · 星辰聚合');
         lastAction = { type: 'hold_fist', from: cur, to: treeMode(), executed: okFist, at: now };
       } else {
         lastAction = { type: 'hold_fist', noop: true, at: now };
       }
     } else if (kind === 'open') {
       if (cur !== 'SCATTER') {
-        var okOpen = commit('SCATTER', '张开手掌持续 2 秒 · 星河散开');
+        var okOpen = commit('SCATTER', '张开手掌持续 1 秒 · 星河散开');
         lastAction = { type: 'hold_open', from: cur, to: treeMode(), executed: okOpen, at: now };
       } else {
         lastAction = { type: 'hold_open', noop: true, at: now };
@@ -5551,7 +5565,7 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
       return { action: lastAction, kind: r.kind, want: r.want };
     }
 
-    /* 3) 握拳 / 张开手掌：必须连续保持 2 秒；中途改变/丢失即清零；一次保持只执行一次 */
+    /* 3) 握拳 / 张开手掌：必须连续保持 1 秒；中途改变/丢失即清零；一次保持只执行一次 */
     var treeKind = (!twoActive && (r.kind === 'fist' || r.kind === 'open')) ? r.kind : '';
     if (!treeKind) {
       resetHold();
@@ -5571,19 +5585,33 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
       }
     }
 
-    /* 4) 保留原捏合重播（最低优先级，不与握拳/双指/张掌抢占） */
-    if (r.kind === 'pinch' && !twoActive) {
-      pinchFrames++;
-      if (pinchFrames >= 2 && now > pinchCool) {
+    /* 4) 重播只允许明确的 OK 捏合（最低优先级，不与握拳/双指/张掌抢占）：
+       必须拇指-食指指尖相接 + 其余三指伸直 + 连续稳定保持 PINCH_HOLD_MS；
+       中途改变、移动超过容差或手部丢失即清零；一次保持只触发一次；开场/查看器期间不触发。 */
+    if (r.kind === 'pinch' && !twoActive && !isIntro() && !isPhotosOpen()) {
+      if (!pinchState.since) {
+        pinchState.since = now; pinchState.lastAt = now;
+        pinchState.ref = { x: cue.x, y: cue.y }; pinchState.latch = false;
+      } else if (now - pinchState.lastAt > CFG.FRAME_GAP_MS) {
+        pinchState.since = now; pinchState.lastAt = now;
+        pinchState.ref = { x: cue.x, y: cue.y }; pinchState.latch = false;
+      } else {
+        pinchState.lastAt = now;
+        if (Math.hypot((cue.x - pinchState.ref.x) * ar, cue.y - pinchState.ref.y) > CFG.PINCH_MOVE_TOL) {
+          pinchState.ref = { x: cue.x, y: cue.y }; pinchState.since = now;
+        }
+      }
+      if (!pinchState.latch && (now - pinchState.since) >= CFG.PINCH_HOLD_MS && now > pinchCool) {
+        pinchState.latch = true;
         pinchCool = now + CFG.PINCH_COOL_MS;
-        if (!isPhotosOpen() && window.__TREE__ && window.__TREE__.replay) {
+        if (window.__TREE__ && window.__TREE__.replay) {
           window.__TREE__.replay();
           lastAction = { type: 'pinch_replay', at: now };
           say('✧ 重播动画');
         }
       }
     } else {
-      pinchFrames = 0;
+      resetPinch();
     }
     return { action: null, kind: r.kind, want: r.want, twoActive: twoActive };
   }
@@ -5691,10 +5719,12 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
       hold: { kind: hold.kind, elapsedMs: hold.since ? Math.round(now - hold.since) : 0, consumed: hold.consumed, active: !!hold.kind && !hold.consumed },
       two: { active: two.active, stillMs: two.stillSince ? Math.round(now - two.stillSince) : 0, latch: two.latch },
       swipe: { armed: swipe.armed, cooldownMs: Math.max(0, Math.round(swipe.lockUntil - now)), hist: swipe.hist.length, lastDir: lastSwipe },
+      pinch: { since: pinchState.since, elapsedMs: pinchState.since ? Math.round(now - pinchState.since) : 0, latch: pinchState.latch, active: !!pinchState.since && !pinchState.latch },
       lastAction: lastAction,
       thresholds: {
         HOLD_MS: CFG.HOLD_MS, TWO_GAP_MAX: CFG.TWO_GAP_MAX, TWO_STILL_MS: CFG.TWO_STILL_MS,
-        SWIPE_DX_MIN: CFG.SWIPE_DX_MIN, SWIPE_COOLDOWN_MS: CFG.SWIPE_COOLDOWN_MS
+        SWIPE_DX_MIN: CFG.SWIPE_DX_MIN, SWIPE_COOLDOWN_MS: CFG.SWIPE_COOLDOWN_MS,
+        PINCH_GAP_MAX: CFG.PINCH_GAP_MAX, PINCH_HOLD_MS: CFG.PINCH_HOLD_MS, PINCH_MOVE_TOL: CFG.PINCH_MOVE_TOL
       },
       cursor: window.GIFTS && window.GIFTS.gestureCursor ? window.GIFTS.gestureCursor() : -1
     };
@@ -5718,7 +5748,6 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
       resetTrackingState();
       lastAction = null;
       pinchCool = 0;
-      pinchFrames = 0;
       lastKind = '';
       lastSeen = 0;
       previewLM = null;
@@ -5739,6 +5768,7 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
         hold: { kind: hold.kind, since: hold.since, lastAt: hold.lastAt, consumed: hold.consumed },
         two: { active: two.active, stillSince: two.stillSince, latch: two.latch },
         swipe: { armed: swipe.armed, lockUntil: swipe.lockUntil, hist: swipe.hist.length, lastDir: lastSwipe },
+        pinch: { since: pinchState.since, lastAt: pinchState.lastAt, latch: pinchState.latch, active: !!pinchState.since && !pinchState.latch },
         lastAction: lastAction
       };
     }
@@ -6069,7 +6099,7 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
 
   var $ = function (id) { return document.getElementById(id); };
   var el = {};
-  var ptr = { x: 0, y: 0, downX: 0, downY: 0, moved: false, has: false };
+  var ptr = { x: 0, y: 0, downX: 0, downY: 0, moved: false, has: false, type: 'mouse' };
   var pointerYaw = 0, pointerPitch = 0;
   var blessingShown = false;
 
@@ -6155,6 +6185,7 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
 
   A.topCv.addEventListener('pointerdown', function (e) {
     ptr.has = true; ptr.moved = false;
+    ptr.type = e.pointerType || 'mouse';
     ptr.downX = e.clientX; ptr.downY = e.clientY;
   }, { passive: true });
 
@@ -6167,6 +6198,8 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
   }, { passive: true });
 
   document.addEventListener('dblclick', function (e) {
+    /* 触屏上的双击容易在点按/手势操作时误触发重播；重播保留给鼠标双击、面板 ↻ 按钮和明确的 OK 捏合手势 */
+    if (ptr.type === 'touch') return;
     if (e.target.closest && e.target.closest('.v176-bar, .v176-panel, .photo-view, .mg, .intro-skip')) return;
     var p = toLocal(e);
     if (G.hit(p.x, p.y)) return;
