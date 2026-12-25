@@ -2468,9 +2468,17 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
   var MASK_DIV = 3;
   var maskCv = document.createElement('canvas');
   var maskCtx = maskCv.getContext('2d', { willReadFrequently: true });
-  var maskTex = null, maskTick = 0, maskOK = false;
+  var maskTex = null, maskOK = false;
   var MASK_SELECTORS = '.blessing, .code-card, .gift-hint, .v176-bar, .v176-mode, ' +
     '.v176-panel.open, .intro-skip.show, .photo-view.open, .mg.open';
+  /* P10.2：遮罩避让的 DOM 布局/样式缓存与重绘节流（原实现每 2 帧 query+getBoundingClientRect+getComputedStyle+blur+texImage2D）
+     缓存最多每 240ms 刷新一次；遮罩约 10–15Hz 重绘/上传，视觉上仍连续，但不再每帧触发强制布局与纹理上传。 */
+  var MASK_DOM_TTL_MS = 480;
+  var MASK_ANIM_MS = 66;
+  var MASK_SETTLE_MS = 180;
+  var MASK_STATIC_MS = 340;
+  var maskNodes = null, maskNodeRects = [], maskNodeCount = 0, maskCacheAt = 0, maskDirty = true;
+  var maskBlurCss = '', maskBlurable = false, maskLastPaintAt = -1e9;
 
   /* 亮底专用：饱和玫粉为主 + 少量白高光，白底上依然清晰 */
   var PAL = [
@@ -2814,57 +2822,82 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
     var w = Math.max(8, Math.round(A.W / MASK_DIV));
     var h = Math.max(8, Math.round(A.H / MASK_DIV));
     if (maskCv.width !== w || maskCv.height !== h) { maskCv.width = w; maskCv.height = h; }
+    maskBlurable = !!(maskCtx && typeof maskCtx.filter === 'string');
+    maskBlurCss = 'blur(' + Math.max(2.4, w * 0.011).toFixed(2) + 'px)';
+    maskDirty = true;
   }
 
-  function paintMask(t, prog) {
+  /* P10.2：缓存遮罩需要避让的 DOM 节点矩形/可见性；只有 TTL 到期、resize 或首次绘制才读取布局与样式 */
+  function refreshMaskNodes(now) {
+    maskNodes = document.querySelectorAll(MASK_SELECTORS);
+    var arr = maskNodeRects, n = 0;
+    for (var i = 0; i < maskNodes.length; i++) {
+      var node = maskNodes[i];
+      var st = window.getComputedStyle(node);
+      if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') < 0.05) continue;
+      var r = node.getBoundingClientRect();
+      if (r.width < 2 || r.height < 2) continue;
+      var o = arr[n];
+      if (!o) o = arr[n] = { x: 0, y: 0, rx: 0, ry: 0 };
+      o.x = r.left + r.width / 2;
+      o.y = r.top + r.height / 2;
+      o.rx = r.width / 2 + 16;
+      o.ry = r.height / 2 + 12;
+      n++;
+    }
+    maskNodeCount = n;
+    maskCacheAt = now;
+    maskDirty = false;
+  }
+
+  function paintMaskRect(cx, cy, rx, ry, kx, ky) {
+    var X = cx * kx, Y = cy * ky, RX = Math.max(2, rx * kx), RY = Math.max(2, ry * ky);
+    maskCtx.fillRect(X - RX, Y - RY, RX * 2, RY * 2);
+  }
+  function paintMaskEll(cx, cy, rx, ry, kx, ky) {
+    var X = cx * kx, Y = cy * ky, RX = Math.max(2, rx * kx), RY = Math.max(2, ry * ky);
+    maskCtx.beginPath();
+    if (maskCtx.ellipse) maskCtx.ellipse(X, Y, RX, RY, 0, 0, TAU);
+    else {
+      maskCtx.save();
+      maskCtx.translate(X, Y);
+      maskCtx.scale(RX / Math.max(1, RY), 1);
+      maskCtx.arc(0, 0, RY, 0, TAU);
+      maskCtx.restore();
+    }
+    maskCtx.fill();
+  }
+
+  function paintMask(t, prog, nowMs) {
     if (!maskCtx || !A.W || !A.H) return;
-    resizeMask();
+    var wantW = Math.max(8, Math.round(A.W / MASK_DIV));
+    var wantH = Math.max(8, Math.round(A.H / MASK_DIV));
+    if (maskCv.width !== wantW || maskCv.height !== wantH || !maskBlurCss) resizeMask();
     var w = maskCv.width, h = maskCv.height;
     var kx = w / A.W, ky = h / A.H;
+    var now = (typeof nowMs === 'number' && isFinite(nowMs)) ? nowMs : performance.now();
+    if (maskDirty || !maskNodes || (now - maskCacheAt) > MASK_DOM_TTL_MS) refreshMaskNodes(now);
     maskCtx.setTransform(1, 0, 0, 1, 0, 0);
     maskCtx.globalAlpha = 1;
     maskCtx.fillStyle = '#ffffff';
     maskCtx.fillRect(0, 0, w, h);
 
-    var blurable = (typeof maskCtx.filter === 'string');
-    if (blurable) maskCtx.filter = 'blur(' + Math.max(2.4, w * 0.011).toFixed(2) + 'px)';
+    if (maskBlurable) maskCtx.filter = maskBlurCss;
     maskCtx.fillStyle = '#000000';
 
-    function rect(cx, cy, rx, ry) {
-      var X = cx * kx, Y = cy * ky, RX = Math.max(2, rx * kx), RY = Math.max(2, ry * ky);
-      maskCtx.fillRect(X - RX, Y - RY, RX * 2, RY * 2);
-    }
-    function ell(cx, cy, rx, ry) {
-      var X = cx * kx, Y = cy * ky, RX = Math.max(2, rx * kx), RY = Math.max(2, ry * ky);
-      maskCtx.beginPath();
-      if (maskCtx.ellipse) maskCtx.ellipse(X, Y, RX, RY, 0, 0, TAU);
-      else {
-        maskCtx.save();
-        maskCtx.translate(X, Y);
-        maskCtx.scale(RX / Math.max(1, RY), 1);
-        maskCtx.arc(0, 0, RY, 0, TAU);
-        maskCtx.restore();
-      }
-      maskCtx.fill();
+    /* DOM 上的文字块 / 图案块：使用缓存的矩形，边缘由 blur 羽化 */
+    for (var i = 0; i < maskNodeCount; i++) {
+      var q = maskNodeRects[i];
+      paintMaskRect(q.x, q.y, q.rx, q.ry, kx, ky);
     }
 
-    /* DOM 上的文字块 / 图案块：矩形略放大，边缘由 blur 羽化 */
-    var nodes = document.querySelectorAll(MASK_SELECTORS);
-    for (var i = 0; i < nodes.length; i++) {
-      var r = nodes[i].getBoundingClientRect();
-      if (r.width < 2 || r.height < 2) continue;
-      var st = window.getComputedStyle(nodes[i]);
-      if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') < 0.05) continue;
-      rect(r.left + r.width / 2, r.top + r.height / 2, r.width / 2 + 16, r.height / 2 + 12);
-    }
-
-    /* 20 只礼物 + 悬浮小礼物 + 发光照片卡 */
+    /* 20 只礼物 + 悬浮小礼物 + 发光照片卡（gifts.js 复用返回数组） */
     if (window.GIFTS && window.GIFTS.maskRects) {
       var rs = window.GIFTS.maskRects(t, prog);
-      for (var j = 0; j < rs.length; j++) ell(rs[j].x, rs[j].y, rs[j].rx, rs[j].ry);
+      for (var j = 0; j < rs.length; j++) paintMaskEll(rs[j].x, rs[j].y, rs[j].rx, rs[j].ry, kx, ky);
     }
 
-    if (blurable) maskCtx.filter = 'none';
+    if (maskBlurable) maskCtx.filter = 'none';
     maskOK = true;
   }
 
@@ -3094,10 +3127,27 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
     gl.uniform1f(u.uLtOff, 0);
     gl.uniform1f(u.uAlphaMul, 1);
 
-    /* 只在散开态启用避让：树态粒子在树上，完全不受影响（零开销） */
+    /* 只在散开态启用避让：树态粒子在树上，完全不受影响（零开销）
+       P10.2：遮罩按时间节流重绘/上传（散开过渡约 15Hz，稳定后约 10Hz），不再每 2 帧强制布局与 texImage2D */
     var maskOn = A.smooth(0.25, 0.90, prog);
     if (maskOn > 0.001 && maskTex) {
-      if ((maskTick++ % 2) === 0) { paintMask(t, prog); uploadMask(); }
+      var maskNow = (typeof performance !== 'undefined' && performance.now) ? performance.now() : t * 1000;
+      /* 过渡态约 15Hz；礼盒开/合动画期间约 5.5Hz；完全稳定（含仅照片浮层打开）约 3Hz，纹理复用，不再重复 blur+texImage2D。
+         稳定态盒子只有轻微上下浮动，遮罩椭圆本身带 1.2 倍外扩 + 模糊羽化，3Hz 刷新不会露出雪花。 */
+      var maskBusy = false;
+      var gb = window.GIFTS && window.GIFTS.boxes;
+      if (gb) {
+        for (var gi = 0; gi < gb.length; gi++) {
+          var gst = gb[gi].state;
+          if (gst === 'opening' || gst === 'closing') { maskBusy = true; break; }
+        }
+      }
+      var maskIv = (prog > 0.25 && prog < 0.94) ? MASK_ANIM_MS : (maskBusy ? MASK_SETTLE_MS : MASK_STATIC_MS);
+      if (!maskOK || maskDirty || (maskNow - maskLastPaintAt) >= maskIv) {
+        paintMask(t, prog, maskNow);
+        uploadMask();
+        maskLastPaintAt = maskNow;
+      }
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, maskTex);
       gl.uniform1i(u.uMaskTex, 0);
@@ -3373,10 +3423,9 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
   var current = null;
   var hover = null;
 
-  /* 手势选中：当前聚焦的礼物序号、是否绘制选中光环、树态下排队的意图 */
+  /* 手势选中：当前聚焦的礼物序号、是否绘制选中光环 */
   var cursor = 0;
   var gestureActive = false;
-  var pendingGesture = null;
   var gestureHoldUntil = 0;   // 手势切换/开照片后短暂保持礼物可见，避免闪一下
 
   /* ---------- 颜色工具 ---------- */
@@ -3438,6 +3487,7 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
     boxes.length = 0;
     for (var i = 0; i < COUNT; i++) {
       boxes.push({
+        idx: i,
         slot: 'g' + (i + 1),
         skin: SKIN[i % SKIN.length],
         ax: 0, ay: 0, d: 20, size: 0.5,
@@ -3754,7 +3804,7 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
     ctx.beginPath(); ctx.ellipse(sx, ringY, rx, ry, 0, 0, TAU); ctx.stroke();
     ctx.setLineDash([]);
     /* 序号胶囊（11px bold 白字、1px 白边） */
-    var num = String(boxes.indexOf(b) + 1);
+    var num = String(b.idx + 1);
     var ly = ringY - ry - 12, cw = num.length > 1 ? 24 : 21, ch = 16;
     ctx.beginPath();
     if (ctx.roundRect) ctx.roundRect(sx - cw / 2, ly - ch / 2, cw, ch, 8);
@@ -3769,6 +3819,20 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
     ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
     ctx.fillText(num, sx, ly + 0.6);
     ctx.restore();
+  }
+
+  /* 盒顶/盒盖顶面路径：P10.2 从 drawBox 内的每帧闭包改为模块级函数，避免散开态每帧创建 40 个闭包 */
+  function boxTopPath(ctx, fw, bh, sw, dz) {
+    ctx.beginPath();
+    ctx.moveTo(-fw, -bh); ctx.lineTo(fw, -bh);
+    ctx.lineTo(fw + sw, -bh - dz * 0.85); ctx.lineTo(-fw + sw, -bh - dz * 0.85);
+    ctx.closePath();
+  }
+  function boxLidTopPath(ctx, fw, lidH, sw, dz) {
+    ctx.beginPath();
+    ctx.moveTo(-fw * 1.06, -lidH); ctx.lineTo(fw * 1.06, -lidH);
+    ctx.lineTo(fw * 1.06 + sw, -lidH - dz * 0.85); ctx.lineTo(-fw * 1.06 + sw, -lidH - dz * 0.85);
+    ctx.closePath();
   }
 
   /* ---------------- 单只圣诞礼物 ---------------- */
@@ -3869,18 +3933,12 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
     ctx.beginPath(); ctx.moveTo(fw + sw, -bh - dz * 0.85); ctx.lineTo(fw + sw, -dz * 0.85); ctx.stroke();
 
     /* 顶面（开盖后是暗盒口） */
-    var topPath = function () {
-      ctx.beginPath();
-      ctx.moveTo(-fw, -bh); ctx.lineTo(fw, -bh);
-      ctx.lineTo(fw + sw, -bh - dz * 0.85); ctx.lineTo(-fw + sw, -bh - dz * 0.85);
-      ctx.closePath();
-    };
     if (b.open > 0.04) {
-      ctx.fillStyle = 'rgba(74,44,62,0.92)'; topPath(); ctx.fill();
-      ctx.fillStyle = rgbaShade(body, 0.55, 0.38); topPath(); ctx.fill();
+      ctx.fillStyle = 'rgba(74,44,62,0.92)'; boxTopPath(ctx, fw, bh, sw, dz); ctx.fill();
+      ctx.fillStyle = rgbaShade(body, 0.55, 0.38); boxTopPath(ctx, fw, bh, sw, dz); ctx.fill();
     } else {
-      ctx.fillStyle = shade(S.lid, 1.10); topPath(); ctx.fill();
-      ctx.fillStyle = 'rgba(255,255,255,0.20)'; topPath(); ctx.fill();
+      ctx.fillStyle = shade(S.lid, 1.10); boxTopPath(ctx, fw, bh, sw, dz); ctx.fill();
+      ctx.fillStyle = 'rgba(255,255,255,0.20)'; boxTopPath(ctx, fw, bh, sw, dz); ctx.fill();
     }
 
     /* 宽缎带：竖 + 横 + 缎面高光 */
@@ -3916,13 +3974,7 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
     ctx.fillStyle = 'rgba(255,255,255,0.34)';
     ctx.fillRect(-fw * 1.06, -lidH, fw * 2.12, lidH * 0.34);
 
-    var lidTop = function () {
-      ctx.beginPath();
-      ctx.moveTo(-fw * 1.06, -lidH); ctx.lineTo(fw * 1.06, -lidH);
-      ctx.lineTo(fw * 1.06 + sw, -lidH - dz * 0.85); ctx.lineTo(-fw * 1.06 + sw, -lidH - dz * 0.85);
-      ctx.closePath();
-    };
-    ctx.fillStyle = shade(S.lid, 1.08); lidTop(); ctx.fill();
+    ctx.fillStyle = shade(S.lid, 1.08); boxLidTopPath(ctx, fw, lidH, sw, dz); ctx.fill();
     ctx.fillStyle = shade(S.lid, 0.66);
     ctx.beginPath();
     ctx.moveTo(fw * 1.06, -lidH); ctx.lineTo(fw * 1.06 + sw, -lidH - dz * 0.85);
@@ -4023,16 +4075,13 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
     var prog = window.TREE.getProg();
     var pv = window.P7V_SPACE;
     var pvActive = !!(pv && pv.replacesFloaties && pv.replacesFloaties());
+    var hasGiftPose = !!(pv && typeof pv.giftPose === 'function');
     var revealAt = 0.93;
     if (pv && typeof pv.giftRevealThreshold === 'function') {
       var pvAt = pv.giftRevealThreshold();
       if (typeof pvAt === 'number' && isFinite(pvAt)) revealAt = pvAt;
     }
-    /* 树态下触发的手势，等散开动画基本到位再兑现，避免照片从不可见的盒子弹出 */
-    if (pendingGesture && prog > 0.94) {
-      var pg = pendingGesture; pendingGesture = null;
-      if (pg.action === 'open') openSelected();
-    }
+    /* P10：礼物手势只在 SCATTER 散开页面中执行，不再在树态排队，避免切到散开页后误开礼盒 */
     /* 视觉增强启用时，由外部模块负责爆散阶段的提前显现；默认仍沿用 ui.js 的 enabled 门槛 */
     var enabledNow = enabled;
     if (pvActive && window.TREE.getMode && window.TREE.getMode() === 'SCATTER' &&
@@ -4043,7 +4092,7 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
     var want = ((enabledNow || performance.now() < gestureHoldUntil) && prog > revealAt) ? 1 : 0;
     for (var i = 0; i < boxes.length; i++) {
       var b = boxes[i];
-      if (pv && typeof pv.giftPose === 'function') {
+      if (hasGiftPose) {
         try {
           var pose = pv.giftPose(b, i, t, prog);
           if (pose) {
@@ -4196,27 +4245,45 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
   }
 
   /* 供 tree.js 的雪花遮罩使用：把画面里所有「图案」的屏幕占位交出去，
-     让六角雪花在这些位置淡出、在相接处柔和过渡。 */
+     让六角雪花在这些位置淡出、在相接处柔和过渡。
+     P10.2：复用输出数组与几何对象，避免散开态每次遮罩重绘都分配数十个临时对象。 */
+  var maskOut = [], maskPool = [], maskCount = 0;
+  function maskPush(x, y, rx, ry) {
+    var o = maskPool[maskCount];
+    if (!o) o = maskPool[maskCount] = { x: 0, y: 0, rx: 0, ry: 0 };
+    o.x = x; o.y = y; o.rx = rx; o.ry = ry;
+    maskOut[maskCount++] = o;
+  }
   GIFTS.maskRects = function (t, prog) {
-    var out = [], i, b;
+    maskCount = 0;
+    var i, b;
     for (i = 0; i < boxes.length; i++) {
       b = boxes[i];
       if (b.reveal < 0.35 || b.hw < 2) continue;
-      out.push({ x: b.sx, y: b.sy - b.bh * 0.5, rx: b.hw * 1.24, ry: b.bh * 1.18 });
+      maskPush(b.sx, b.sy - b.bh * 0.5, b.hw * 1.24, b.bh * 1.18);
     }
     if (A.smooth(0.42, 0.96, prog) > 0.01 &&
         !(window.P7V_SPACE && window.P7V_SPACE.replacesFloaties && window.P7V_SPACE.replacesFloaties())) {
       for (i = 0; i < floaties.length; i++) {
-        var f = floaties[i], p = floatyPos(f, t), s = f.size * f.z;
-        out.push({ x: p.x, y: p.y - s * 0.8, rx: s * 1.6, ry: s * 1.7 });
+        var f = floaties[i], s = f.size * f.z;
+        maskPush(
+          A.cx + f.x * A.W * 0.47 + Math.sin(t * f.sp + f.ph) * 8,
+          A.oy * 0.92 + f.y * A.H * 0.42 + Math.cos(t * f.sp * 0.8 + f.ph) * 7 - s * 0.8,
+          s * 1.6, s * 1.7);
       }
       var slides = collectSlides();
-      for (var k = 0; k < slides.length; k++) {
-        var q = photoCardPos(k, slides.length, t);
-        out.push({ x: q.x, y: q.y, rx: q.w * 0.72, ry: q.h * 0.86 });
+      var nSlides = slides.length;
+      var cw = Math.min(64, A.W * 0.14);
+      for (var k = 0; k < nSlides; k++) {
+        var ang = k / nSlides * TAU + t * 0.07;
+        maskPush(
+          A.cx + Math.cos(ang) * A.W * 0.13,
+          A.oy * 0.92 + Math.sin(ang) * A.H * 0.11,
+          cw * 0.72, cw * 0.74 * 0.86);
       }
     }
-    return out;
+    maskOut.length = maskCount;
+    return maskOut;
   };
 
   /* ---------------- 对外 ---------------- */
@@ -4254,13 +4321,34 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
   };
   GIFTS.isBusy = function () { return !!current; };
 
-  /* ---------------- 手势操控：切换礼物 / 打开礼盒里的照片 ---------------- */
-  function ensureScatter() {
-    if (window.TREE && window.TREE.getProg() < 0.9) {
-      if (window.__TREE__) window.__TREE__.setMode('SCATTER');
-      return false;
+  /* ---------------- 手势操控（P10）：仅在 SCATTER 散开页生效 ----------------
+     · 双指并拢静止 → 打开当前 cursor 礼盒（不切换索引）
+     · 双指并拢横滑 → 切到下一个礼盒并自动打开
+     · 普通横向滑动 → 切到下一个礼物，不打开
+     开场、树态、散开动画中、照片查看器打开、开箱动画期间均拒绝，不排队、不改变 cursor。 */
+  function giftGestureReady() {
+    if (!window.TREE || !window.TREE.getMode || window.TREE.getMode() !== 'SCATTER') {
+      return { ok: false, reason: 'not_scattered' };
     }
-    return true;
+    if (!window.TREE.getProg || window.TREE.getProg() < 0.94) {
+      return { ok: false, reason: 'scatter_animating' };
+    }
+    if (window.TREE.isIntro && window.TREE.isIntro()) {
+      return { ok: false, reason: 'intro' };
+    }
+    if (window.PHOTOS && window.PHOTOS.isOpen && window.PHOTOS.isOpen()) {
+      return { ok: false, reason: 'photo_open' };
+    }
+    if (window.PHOTOVIEWER && window.PHOTOVIEWER.isOpen && window.PHOTOVIEWER.isOpen()) {
+      return { ok: false, reason: 'viewer_open' };
+    }
+    if (current) {
+      return { ok: false, reason: 'gift_busy' };
+    }
+    for (var i = 0; i < boxes.length; i++) {
+      if (boxes[i].state === 'opening') return { ok: false, reason: 'gift_opening' };
+    }
+    return { ok: true, reason: '' };
   }
   function clearOpened() {
     if (window.PHOTOS && window.PHOTOS.isOpen && window.PHOTOS.isOpen()) window.PHOTOS.hide();
@@ -4278,31 +4366,61 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
     b.reveal = 1; b.wait = b.delay + 1;
     GIFTS.open(b);
     return {
-      index: cursor, slot: b.slot, pending: false,
+      index: cursor, slot: b.slot, pending: false, opened: true,
       hasPhoto: !!(window.PHOTOS && window.PHOTOS.has && window.PHOTOS.has(b.slot))
     };
   }
-  /* 手掌向右挥 → 下一个礼物；向左挥 → 上一个（只切换选中，不打开） */
+  function gestureRefuse(action, ready) {
+    var b = boxes[cursor];
+    return {
+      ok: false, action: action, opened: false, pending: false,
+      index: cursor, slot: b.slot, reason: ready.reason
+    };
+  }
+  /* 双指横滑 / 普通滑动：左右滑都切到「下一个」（P10 规则），按 open 决定是否自动开盒 */
+  GIFTS.gestureNext = function (open) {
+    var ready = giftGestureReady();
+    var action = open ? 'two_swipe' : 'swipe_next';
+    if (!ready.ok) return gestureRefuse(action, ready);
+    cursor = (cursor + 1) % COUNT;
+    gestureActive = true;
+    hover = boxes[cursor];
+    if (open) {
+      var r = openSelected();
+      r.ok = true; r.action = action; r.opened = true; r.pending = false; r.dir = 1;
+      return r;
+    }
+    clearOpened();
+    return {
+      ok: true, action: action, opened: false, pending: false,
+      index: cursor, slot: boxes[cursor].slot, dir: 1
+    };
+  };
+  /* 双指并拢静止 → 打开当前选中礼盒（不切索引） */
+  GIFTS.gestureOpen = function () {
+    var ready = giftGestureReady();
+    if (!ready.ok) return gestureRefuse('two_still', ready);
+    gestureActive = true;
+    hover = boxes[cursor];
+    var r = openSelected();
+    r.ok = true; r.action = 'two_still'; r.opened = true; r.pending = false;
+    return r;
+  };
+  /* 兼容旧版方向选择接口：不再自动打开、不在树态排队，只允许在 SCATTER 中切换选中 */
   GIFTS.gestureMove = function (dir) {
+    var ready = giftGestureReady();
     var d = dir > 0 ? 1 : -1;
+    if (!ready.ok) {
+      var ref = gestureRefuse('move', ready);
+      ref.dir = d;
+      return ref;
+    }
     cursor = (cursor + d + COUNT) % COUNT;
     gestureActive = true;
     var b = boxes[cursor];
     hover = b;
     clearOpened();
-    if (!ensureScatter()) pendingGesture = { action: 'move' };
-    return { index: cursor, slot: b.slot, dir: d, pending: !!pendingGesture };
-  };
-  /* 两指并拢 → 打开当前选中的礼盒，照片从盒中升起 */
-  GIFTS.gestureOpen = function () {
-    gestureActive = true;
-    var b = boxes[cursor];
-    hover = b;
-    if (!ensureScatter()) {
-      pendingGesture = { action: 'open' };
-      return { index: cursor, slot: b.slot, pending: true };
-    }
-    return openSelected();
+    return { ok: true, action: 'move', opened: false, pending: false, index: cursor, slot: b.slot, dir: d };
   };
   GIFTS.gestureCursor = function () { return cursor; };
   GIFTS.setGestureActive = function (v) { gestureActive = !!v; };
@@ -4316,11 +4434,16 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
   };
   GIFTS.boxes = boxes;
   GIFTS.layer = 'top';
+  var orderBuf = [];
   GIFTS.draw = function (ctx, t, dt) {
     update(dt, t);
     var order = boxes;
     if (window.P7V_SPACE && window.P7V_SPACE.replacesFloaties && window.P7V_SPACE.replacesFloaties()) {
-      order = boxes.slice().sort(function (a, b) { return b.d - a.d; });
+      /* P10.2：复用排序数组，避免每帧 boxes.slice() 分配 */
+      order = orderBuf;
+      if (order.length !== boxes.length) order.length = boxes.length;
+      for (var oi = 0; oi < boxes.length; oi++) order[oi] = boxes[oi];
+      order.sort(function (a, b) { return b.d - a.d; });
     }
     for (var i = 0; i < order.length; i++) drawBox(ctx, order[i], t);
     drawFloaties(ctx, t, window.TREE.getProg());
@@ -4742,11 +4865,15 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
 /* ===== src/gesture.js ===== */
 /* ==========================================================================
    gesture.js — MediaPipe 手势操控（本地依赖优先，失败自动降级 / 自愈）
-   握拳 → 聚合 · 张掌 → 散开 · 双指并拢 → 打开礼盒照片
-   手掌右挥 → 下一个礼物（左挥上一个）· 捏合 → 重播
-   v27 修复：隐藏 video 停止解码、detect 异常被静默吞掉、重复 rAF 链、
-   开场期间意图被丢弃、判定阈值过严、预览双重镜像、GPU delegate 不稳。
-   v28 参照视频姿势：新增双指并拢与挥手切换，握拳仍为聚合手势。
+   P10 手势规则：
+     · 握拳保持 2 秒 → 聚合（TREE）；张开手掌保持 2 秒 → 散开（SCATTER）
+       —— 连续识别、中途改变或手部离开即取消；一次持续只执行一次
+     · 双指（食指+中指）并拢：
+         - 静止 → 打开当前礼物盒（不切换索引）
+         - 向左/向右横滑 → 切到下一个礼物盒并自动打开
+     · 非双指并拢的普通横向滑动 → 切到下一个礼物（不打开）
+     · 礼物手势只在 SCATTER 散开页面中有效；动画/查看器/冷却期间锁定
+     · 保留原 MediaPipe 架构、预览、自愈重建、捏合重播、视差与原有挥手阈值
    ========================================================================== */
 (function () {
   'use strict';
@@ -4756,14 +4883,43 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
   var stream = null, landmarker = null, lvt = -1, lastDetect = 0;
   var pinchCool = 0, previewOn = false;
   var el = {};
-  var stableMode = 0, stableCount = 0;
   var lastSeen = 0;
-  var lastTs = 0, detectErrors = 0, lastError = '', rebuilding = false, enableAt = 0;
+  var lastTs = 0, detectErrors = 0, lastError = '', rebuilding = false, enableAt = 0, armedAt = 0;
+  /* P10.2 性能：检测循环取消句柄 / 自适应检测间隔 / 预览单实例令牌 / 可见性暂停 */
+  var rafId = 0, previewRaf = 0, previewToken = 0, previewCtx = null, previewW = 0, previewH = 0;
+  var paused = false, visibilityBound = false;
+  var DETECT_MIN_MS = 32, DETECT_MAX_MS = 66;
+  var detectInterval = 47, detectCostEma = 0;
+  var PREVIEW_MIN_MS = 33;
   var visionMod = null, fileset = null, modelPath = null, delegation = 'CPU';
-  var pendingMode = null, pendingLabel = '';
   var diag = { camera: false, model: '', frames: 0, hands: 0, errors: 0 };
   var lastKind = '';
-  var swipeHist = [], swipeCool = 0, swipeSuppressUntil = 0, lastSwipe = 0, twoCool = 0;
+  var lastSwipe = 0, lastAction = null, pinchFrames = 0;
+  var lastFrameAt = 0, lastTwoAt = 0;
+  var holdProgress = 0, twoProgress = 0;
+
+  /* P10 参数：保留原挥手参数（0.14 / 650ms / 950ms / 1.5x），新增持续确认与双指静止判定。
+     距离类阈值均用「手腕(0)→中指 MCP(9)」的掌尺度归一化，并按视频宽高比修正 x 轴。 */
+  var CFG = {
+    HOLD_MS: 2000,           /* 握拳 / 张开手掌连续保持时间 */
+    FRAME_GAP_MS: 240,       /* 连续帧最大间隔，超过视为识别中断，重新计时 */
+    WARMUP_MS: 800,          /* 模型 live 后预热，期间只检测不触发 */
+    TWO_GAP_MAX: 0.48,       /* 食指(8)与中指(12)指尖距离 / 掌尺度 */
+    TWO_STILL_MS: 360,       /* 双指并拢静止确认时间 */
+    TWO_STILL_TOL: 0.030,    /* 静止窗口内允许的手掌中心抖动（画面高度归一化） */
+    TWO_ACTIVE_MS: 180,      /* 双指姿态短暂分类抖动保持窗口 */
+    SWIPE_DX_MIN: 0.14,      /* 原挥手水平位移阈值（画面宽度归一化） */
+    SWIPE_DY_RATIO: 1.5,     /* 水平位移需大于垂直位移的倍数（原阈值） */
+    SWIPE_WINDOW_MS: 650,    /* 原挥手轨迹窗口 */
+    SWIPE_MIN_SPAN_MS: 120,  /* 原挥手最短轨迹时长 */
+    SWIPE_COOLDOWN_MS: 950,  /* 原滑动冷却 */
+    SWIPE_STABLE_MS: 200,    /* 滑动后需稳定一段时间才重新武装 */
+    SWIPE_STABLE_TOL: 0.030, /* 稳定窗口内允许位移（宽高比修正后） */
+    PINCH_COOL_MS: 2600      /* 原捏合重播冷却 */
+  };
+  var hold = { kind: '', since: 0, lastAt: 0, consumed: false };
+  var two = { active: false, stillSince: 0, stillRef: null, latch: false };
+  var swipe = { armed: true, lockUntil: 0, hist: [] };
 
   function say(msg, ms) {
     if (!el.toast) return;
@@ -4778,16 +4934,31 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
     [9,13],[13,14],[14,15],[15,16],[13,17],[17,18],[18,19],[19,20],[0,17]];
 
   function drawPreview() {
-    var g = el.cam.getContext('2d');
-    (function loop() {
-      if (!previewOn) return;
-      var W = el.cam.width, H = el.cam.height;
+    if (!el.cam) return;
+    if (!previewCtx) {
+      previewCtx = el.cam.getContext('2d');
+      previewW = el.cam.width || 320;
+      previewH = el.cam.height || 240;
+    }
+    var g = previewCtx, W = previewW, H = previewH;
+    /* P10.2：预览单实例令牌 + 取消句柄 + 限帧（≤30FPS），避免旧循环残留/与检测和树动画争抢 */
+    previewToken++;
+    var token = previewToken;
+    if (previewRaf) { try { cancelAnimationFrame(previewRaf); } catch (e) { } previewRaf = 0; }
+    var lastDraw = -1e9;
+    function loop(ts) {
+      if (!previewOn || token !== previewToken) return;
+      previewRaf = requestAnimationFrame(loop);
+      if (paused || document.hidden) return;
+      var now = (typeof ts === 'number' && ts > 0) ? ts : performance.now();
+      if (now - lastDraw < PREVIEW_MIN_MS) return;
+      lastDraw = now;
       g.clearRect(0, 0, W, H);
       /* canvas 在 CSS 里已整体 scaleX(-1)，这里不能再镜像一次，否则骨骼与画面反向 */
-      if (el.video.readyState >= 2 && el.video.videoWidth) {
+      if (el.video && el.video.readyState >= 2 && el.video.videoWidth) {
         g.drawImage(el.video, 0, 0, W, H);
       }
-      if (previewLM && performance.now() - lastSeen < 900) {
+      if (previewLM && now - lastSeen < 900) {
         g.save();
         g.strokeStyle = 'rgba(255,255,255,0.85)';
         g.lineWidth = 1.6;
@@ -4816,21 +4987,101 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
       var label;
       if (state === 'loading') label = '模型加载中…';
       else if (state !== 'live') label = '手势未开启';
-      else if (performance.now() - lastSeen > 900) label = '未检测到手 · 把手放进画面';
-      else label = previewKind === 'open' ? '张开手掌 → 散开' :
-        (previewKind === 'fist' ? '握拳 → 聚合' :
-          (previewKind === 'two' ? '双指并拢 → 开照片' :
-            (previewKind === 'pinch' ? '捏合 → 重播' : '调整手势…')));
+      else if (now < armedAt) label = '摄像头稳定中…';
+      else if (now - lastSeen > 900) label = '未检测到手 · 把手放进画面';
+      else if (previewKind === 'two') label = two.latch ? '双指已锁定 · 松开双指再试' : '双指并拢 · 静止开礼盒 / 横滑切并开';
+      else if (hold.kind && !hold.consumed && hold.since) {
+        var left = Math.max(0, (CFG.HOLD_MS - (now - hold.since)) / 1000);
+        label = (hold.kind === 'fist' ? '握拳保持 ' : '张掌保持 ') + left.toFixed(1) + 's → ' + (hold.kind === 'fist' ? '聚合' : '散开');
+      } else label = previewKind === 'open' ? '张开手掌 · 保持 2 秒散开' :
+        (previewKind === 'fist' ? '握拳 · 保持 2 秒聚合' :
+          (previewKind === 'pinch' ? '捏合 → 重播' : '调整手势…'));
       var head = state === 'live' ? '● ' : (state === 'loading' ? '… ' : '○ ');
       g.fillText(head + label + '  (' + previewOpen.toFixed(2) + ')', W / 2, H - 11);
       g.restore();
-      requestAnimationFrame(loop);
-    })();
+    }
+    previewRaf = requestAnimationFrame(loop);
+  }
+
+  function resetHold() {
+    hold.kind = ''; hold.since = 0; hold.lastAt = 0; hold.consumed = false;
+    holdProgress = 0;
+  }
+  function resetTwoStill() {
+    two.stillSince = 0; two.stillRef = null;
+    twoProgress = 0;
+  }
+  function resetTrackingState() {
+    resetHold();
+    resetTwoStill();
+    two.active = false;
+    two.latch = false;
+    swipe.armed = true;
+    swipe.lockUntil = 0;
+    swipe.hist.length = 0;
+    lastTwoAt = 0;
+    lastFrameAt = 0;
+    lastSwipe = 0;
+    pinchFrames = 0;
+    lastKind = '';   /* P10.2：手部丢失/中断后不保留旧滞回分类，避免恢复首帧用过期阈值 */
+  }
+
+  function closeLandmarker() {
+    try { if (landmarker && landmarker.close) landmarker.close(); } catch (e) { }
+    landmarker = null;
+  }
+
+  function onPageHide() { disable(true); }
+  function onVisibilityChange() {
+    if (document.hidden) pauseForHidden();
+    else resumeFromHidden();
+  }
+  function bindVisibility() {
+    if (visibilityBound) return;
+    if (document.addEventListener) document.addEventListener('visibilitychange', onVisibilityChange);
+    window.addEventListener('pagehide', onPageHide);
+    visibilityBound = true;
+  }
+  function unbindVisibility() {
+    if (!visibilityBound) return;
+    if (document.removeEventListener) document.removeEventListener('visibilitychange', onVisibilityChange);
+    window.removeEventListener('pagehide', onPageHide);
+    visibilityBound = false;
+  }
+  /* P10.2：页面隐藏时暂停检测/预览并暂时停用摄像头轨道；恢复时清空未完成手势并重建唯一循环 */
+  function pauseForHidden() {
+    if (paused) return;
+    paused = true;
+    if (rafId) { try { cancelAnimationFrame(rafId); } catch (e) { } rafId = 0; }
+    loop._running = false;
+    previewToken++;
+    if (previewRaf) { try { cancelAnimationFrame(previewRaf); } catch (e) { } previewRaf = 0; }
+    if (stream) stream.getTracks().forEach(function (t) { try { t.enabled = false; } catch (e) { } });
+    resetTrackingState();
+    lastDetect = 0; lvt = -1;
+    diag.hiddenPauses = (diag.hiddenPauses || 0) + 1;
+  }
+  function resumeFromHidden() {
+    if (!paused) return;
+    paused = false;
+    if (stream) stream.getTracks().forEach(function (t) { try { t.enabled = true; } catch (e) { } });
+    resetTrackingState();
+    lastDetect = 0; lvt = -1;
+    if (state === 'live' && landmarker && !rebuilding) loop();
+    if (previewOn && (state === 'live' || state === 'loading')) drawPreview();
+    diag.hiddenResumes = (diag.hiddenResumes || 0) + 1;
   }
 
   function disable(quiet) {
     state = 'off';
     previewOn = false;
+    previewToken++;
+    if (rafId) { try { cancelAnimationFrame(rafId); } catch (e) { } rafId = 0; }
+    loop._running = false;
+    if (previewRaf) { try { cancelAnimationFrame(previewRaf); } catch (e) { } previewRaf = 0; }
+    paused = false;
+    unbindVisibility();
+    if (say._t) { clearTimeout(say._t); say._t = 0; }
     if (el.preview) {
       el.preview.classList.remove('show', 'gesture-live', 'gesture-err');
     }
@@ -4839,9 +5090,16 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
       stream.getTracks().forEach(function (t) { try { t.stop(); } catch (e) { } });
       stream = null;
     }
-    try { el.video.srcObject = null; } catch (e) { }
+    try { if (el.video) el.video.srcObject = null; } catch (e) { }
+    closeLandmarker();
+    resetTrackingState();
+    armedAt = 0;
+    lastSeen = 0;
+    previewLM = null;
+    previewKind = '';
+    previewOpen = 0;
+    lastKind = '';
     diag.camera = false;
-    pendingMode = null;
     if (!quiet) say('手势控制已关闭');
   }
 
@@ -4918,10 +5176,18 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
       baseOptions: { modelAssetPath: modelPath, delegate: 'CPU' },
       runningMode: 'VIDEO', numHands: 1
     }).then(function (lm) {
+      if (state !== 'live') {
+        try { if (lm && lm.close) lm.close(); } catch (e2) { }
+        rebuilding = false;
+        return;
+      }
       landmarker = lm; delegation = 'CPU';
       detectErrors = 0; lastTs = 0; lvt = -1; rebuilding = false;
+      resetTrackingState();
+      armedAt = performance.now() + 400;
       diag.model = modelPath + ' / CPU (rebuilt)';
-      if (state === 'live') { say('手势识别已自动恢复', 3000); loop(); }
+      say('手势识别已自动恢复', 3000);
+      loop();
     }).catch(function (e) {
       rebuilding = false;
       lastError = String((e && e.message) || e);
@@ -4932,42 +5198,64 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
   }
 
   function enable() {
+    if (state === 'loading' || state === 'live' || state === 'destroyed') return;
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
       say('当前环境不支持摄像头（需 HTTPS 或 localhost）', 4200);
       return;
     }
+    bindVisibility();
+    paused = false;
     state = 'loading';
     enableAt = performance.now();
-    detectErrors = 0; lastTs = 0; lvt = -1;
-    pendingMode = null;
+    detectErrors = 0; lastTs = 0; lvt = -1; lastDetect = 0;
+    detectCostEma = 0; detectInterval = 47;
+    armedAt = 0;
+    resetTrackingState();
+    lastKind = '';
+    lastSeen = 0; previewLM = null; previewKind = ''; previewOpen = 0;
+    pinchCool = 0;
     say('正在启动摄像头…', 9000);
 
     navigator.mediaDevices.getUserMedia({
       video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 30 } },
       audio: false
     }).then(function (s) {
+      if (state !== 'loading') {
+        try { s.getTracks().forEach(function (t) { t.stop(); }); } catch (e) { }
+        throw new Error('cancelled');
+      }
       stream = s;
       diag.camera = true;
       el.video.srcObject = s;
       return el.video.play().catch(function () { });
     }).then(function () {
+      if (state !== 'loading') throw new Error('cancelled');
       previewOn = true;
       el.preview.classList.add('show');
       el.preview.classList.remove('gesture-err');
-      drawPreview();
+      if (!paused && !document.hidden) drawPreview();
       say('摄像头已开启，正在加载手势模型…', 9000);
       return loadVision();
     }).then(function (mod) {
+      if (state !== 'loading') throw new Error('cancelled');
       return createLandmarker(mod);
     }).then(function (lm) {
+      if (state !== 'loading') {
+        try { if (lm && lm.close) lm.close(); } catch (e) { }
+        return;
+      }
       landmarker = lm;
-      if (state !== 'loading') return;
       state = 'live';
+      armedAt = performance.now() + CFG.WARMUP_MS;
+      resetTrackingState();
+      lastFrameAt = 0;
       el.btn.classList.add('gesture-on');
       el.preview.classList.add('gesture-live');
-      say('手势已开启：握拳聚合 · 张掌散开 · 双指并拢开照片 · 右挥切礼物', 4600);
-      loop();
+      say('手势已开启：握拳 / 张掌保持 2 秒 · 双指并拢静止开礼盒 · 双指横滑切下一个并打开', 5200);
+      loop._running = false;
+      if (!paused && !document.hidden) loop();
     }).catch(function (e) {
+      if ((e && e.message) === 'cancelled' || state === 'off') return;
       console.warn('[gesture] init failed', e);
       lastError = String((e && e.message) || e);
       var n = (e && e.name) || '';
@@ -4982,118 +5270,333 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
 
   function loop() {
     if (loop._running) return;
+    if (state !== 'live' || !landmarker || rebuilding || paused) return;
     loop._running = true;
-    requestAnimationFrame(tick);
+    if (rafId) { try { cancelAnimationFrame(rafId); } catch (e) { } rafId = 0; }
+    rafId = requestAnimationFrame(tick);
   }
 
-  /* 分析手部关键点 → {ext 平均伸展, extended 伸指数, pinch 捏合距,
-     twoGap 食中指间距, want 意图}
-     用「手掌尺寸」归一化，手离镜头远近不影响判定；带轻微滞回防止抖动。
-     v28 参照视频的手势姿势：握拳聚合、双指并拢开照片、张掌散开。 */
-  function analyze(lm) {
-    var wrist = lm[0], thumb = lm[4];
-    var palm = Math.max(0.02, Math.hypot(lm[9].x - wrist.x, lm[9].y - wrist.y));
-    var tips = [8, 12, 16, 20], ext = 0, extended = 0, ds = [];
-    for (var ti = 0; ti < tips.length; ti++) {
-      var d = Math.hypot(lm[tips[ti]].x - wrist.x, lm[tips[ti]].y - wrist.y) / palm;
-      ds.push(d); ext += d;
-      if (d > 1.45) extended++;
+  /* 分析手部关键点：
+     所有距离按掌尺度（手腕 0 → 中指 MCP 9）归一化，x 轴先乘视频宽高比，避免 640×480 的画面把横向压扁。
+     手指伸展同时要求 reach(腕→指尖) 与 span(MCP→指尖) 达标，避免把 V 字/双指并拢误判成张掌。
+     分类优先级：握拳 > 双指并拢 > 捏合（重播）> 张开手掌。 */
+  function analyze(lm, aspect) {
+    if (!lm || lm.length < 21) {
+      return { ext: 0, extended: 0, pinch: 9, twoGap: 9, want: 0, kind: '', valid: false, reach: [], span: [], extFlags: [], palm: 0, aspect: 4 / 3 };
+    }
+    var ar = aspect;
+    if (!ar || !isFinite(ar) || ar < 0.2 || ar > 5) {
+      ar = (el.video && el.video.videoWidth && el.video.videoHeight) ? (el.video.videoWidth / el.video.videoHeight) : (4 / 3);
+    }
+    function d(a, b) {
+      var dx = (lm[a].x - lm[b].x) * ar, dy = lm[a].y - lm[b].y;
+      return Math.sqrt(dx * dx + dy * dy);
+    }
+    var palm = Math.max(0.02, d(0, 9));
+    var tipIdx = [8, 12, 16, 20], mcpIdx = [5, 9, 13, 17];
+    var reach = [], span = [], extFlags = [], ds = [], ext = 0, extended = 0, i;
+    for (i = 0; i < 4; i++) {
+      reach[i] = d(0, tipIdx[i]) / palm;
+      span[i] = d(mcpIdx[i], tipIdx[i]) / palm;
+      ds[i] = reach[i];
+      ext += reach[i];
     }
     ext /= 4;
-    var pinch = Math.hypot(thumb.x - lm[8].x, thumb.y - lm[8].y) / palm;
-    /* 双指并拢：食指(8)与中指(12)同时伸直且指尖靠拢，无名指/小指收起，
-       拇指不贴食指（与捏合区分），也不会把四指张开的张掌误判进来 */
-    var twoGap = Math.hypot(lm[8].x - lm[12].x, lm[8].y - lm[12].y) / palm;
-    var twoUp = ds[0] > 1.58 && ds[1] > 1.58;
-    var othersBent = ds[2] < 1.52 && ds[3] < 1.52;
-    var hyst = (lastKind === 'open' || lastKind === 'fist') ? 0.09 : 0;
-    /* 优先级：握拳 > 双指并拢 > 捏合 > 张掌 */
-    var want = 0, kind = '';
-    /* 握拳必须四指都收起：只用平均伸展度会把「双指伸直 + 两指弯曲」误吞成握拳 */
-    var allBent = ds[0] < 1.45 && ds[1] < 1.45 && ds[2] < 1.45 && ds[3] < 1.45;
-    if (allBent && ext < 1.45 + hyst) { want = -1; kind = 'fist'; }
-    else if (twoUp && othersBent && twoGap < 0.50 && pinch > 0.62) { want = 3; kind = 'two'; }
-    else if (pinch < 0.46 && extended >= 2 && ext > 1.32) { want = 2; kind = 'pinch'; }
-    else if (ext > 1.58 - hyst && extended >= 2) { want = 1; kind = 'open'; }
-    lastKind = kind;
-    return { ext: ext, extended: extended, pinch: pinch, twoGap: twoGap, want: want, kind: kind };
-  }
+    var openReach = (lastKind === 'open') ? 1.50 : 1.55;
+    /* span 门槛 0.54：静态真实照片 MediaPipe 抽查中，双指并拢时中指 span=0.61（原 0.62 会漏判）；
+       张开手掌四指 span 0.69–0.94，握拳 0.10–0.27，仍有明显间隔 */
+    var openSpan = (lastKind === 'open') ? 0.50 : 0.54;
+    for (i = 0; i < 4; i++) {
+      extFlags[i] = reach[i] > openReach && span[i] > openSpan;
+      if (extFlags[i]) extended++;
+    }
+    var pinch = d(4, 8) / palm;
+    var twoGap = d(8, 12) / palm;
 
-  /* 手掌平移 → 切换礼物：保留最近 650ms 轨迹，要求水平位移明显且远大于垂直位移。
-     前置摄像头原始帧没有镜像，而预览小窗用了 scaleX(-1)，
-     所以「屏幕上向右」对应原始帧 x 减小，这里统一换算成屏幕方向。 */
-  function trackSwipe(lm, now) {
-    var cx = (lm[0].x + lm[9].x) / 2;
-    var cy = (lm[0].y + lm[9].y) / 2;
-    swipeHist.push({ x: cx, y: cy, t: now });
-    while (swipeHist.length && now - swipeHist[0].t > 650) swipeHist.shift();
-    if (swipeHist.length < 4) return 0;
-    var a = swipeHist[0], b = swipeHist[swipeHist.length - 1];
-    if (b.t - a.t < 120) return 0;
-    var dx = b.x - a.x, dy = b.y - a.y;
-    if (Math.abs(dx) < 0.14 || Math.abs(dx) < Math.abs(dy) * 1.5) return 0;
-    if (now - swipeCool < 950) return 0;
-    swipeCool = now;
-    swipeSuppressUntil = now + 600;
-    swipeHist.length = 0;
-    lastSwipe = -dx > 0 ? 1 : -1;   // 1 = 屏幕向右（下一个），-1 = 向左（上一个）
-    return lastSwipe;
+    /* 双指并拢：食指+中指伸直，无名指/小指收起（允许半蜷曲），两指尖靠拢。
+       优先级在握拳之后、捏合/张掌之前；不再用 thumb-index 距离排除双指，避免拇指收拢时漏判。 */
+    var twoUp = extFlags[0] && extFlags[1];
+    var othersBent = span[2] < 0.72 && span[3] < 0.72 && reach[2] < 1.68 && reach[3] < 1.68;
+    var twoKind = twoUp && othersBent && twoGap < CFG.TWO_GAP_MAX;
+
+    /* 握拳：四指均未伸展，且平均腕→指尖距离低于阈值（保留原滞回） */
+    var fistKind = !extFlags[0] && !extFlags[1] && !extFlags[2] && !extFlags[3] &&
+      ext < (lastKind === 'fist' ? 1.56 : 1.48);
+
+    /* 捏合重播：拇指与食指接近，至少两指伸展；放在双指/握拳之后 */
+    var pinchKind = !twoKind && !fistKind && pinch < 0.46 && extended >= 2 && ext > 1.25;
+
+    /* 张开手掌：至少 3 指伸展（原版 extended>=2 会把双指 V 字误判成张掌），且平均伸展度高 */
+    var openKind = !twoKind && !fistKind && !pinchKind && extended >= 3 && ext > 1.52;
+
+    var want = 0, kind = '';
+    if (fistKind) { want = -1; kind = 'fist'; }
+    else if (twoKind) { want = 3; kind = 'two'; }
+    else if (pinchKind) { want = 2; kind = 'pinch'; }
+    else if (openKind) { want = 1; kind = 'open'; }
+    lastKind = kind;
+    return {
+      ext: ext, extended: extended, pinch: pinch, twoGap: twoGap, want: want, kind: kind,
+      valid: true, reach: reach, span: span, extFlags: extFlags, palm: palm, aspect: ar
+    };
   }
 
   function isIntro() {
-    return !!(window.__TREE__ && window.__TREE__.isIntro && window.__TREE__.isIntro());
+    var T = window.__TREE__ || window.TREE;
+    return !!(T && T.isIntro && T.isIntro());
+  }
+  function treeMode() {
+    var T = window.__TREE__ || window.TREE;
+    return (T && T.getMode) ? T.getMode() : '';
+  }
+  function isPhotosOpen() {
+    return !!( (window.PHOTOS && window.PHOTOS.isOpen && window.PHOTOS.isOpen()) ||
+      (window.PHOTOVIEWER && window.PHOTOVIEWER.isOpen && window.PHOTOVIEWER.isOpen()) );
+  }
+  function isGiftReady() {
+    if (!window.TREE || !window.TREE.getMode) return false;
+    if (window.TREE.getMode() !== 'SCATTER') return false;
+    if (window.TREE.getProg && window.TREE.getProg() < 0.94) return false;
+    if (window.TREE.isIntro && window.TREE.isIntro()) return false;
+    if (isPhotosOpen()) return false;
+    if (window.GIFTS && window.GIFTS.isBusy && window.GIFTS.isBusy()) return false;
+    return true;
   }
 
+  /* 树体模式提交：开场/照片查看器期间不排队、不兑现，避免启动或查看照片时误切换 */
   function commit(m, label) {
-    /* 开场动画期间主场景会拒绝切换：先记下意图，开场结束后自动兑现 */
-    if (isIntro()) { pendingMode = m; pendingLabel = label; return; }
-    if (window.PHOTOS && window.PHOTOS.isOpen && window.PHOTOS.isOpen()) return;
-    var cur = window.__TREE__ ? window.__TREE__.getMode() : '';
-    if (m === 'SCATTER' && cur !== 'SCATTER') { window.__TREE__.setMode('SCATTER'); say(label); }
-    else if (m === 'TREE' && cur !== 'TREE') { window.__TREE__.setMode('TREE'); say(label); }
+    if (isIntro() || isPhotosOpen()) return false;
+    var cur = treeMode();
+    if (m === 'SCATTER' && cur !== 'SCATTER') {
+      if (!window.__TREE__ || !window.__TREE__.setMode) return false;
+      window.__TREE__.setMode('SCATTER');
+      say(label);
+      return true;
+    }
+    if (m === 'TREE' && cur !== 'TREE') {
+      if (!window.__TREE__ || !window.__TREE__.setMode) return false;
+      window.__TREE__.setMode('TREE');
+      say(label);
+      return true;
+    }
+    return false;
   }
 
-  function applyWant(want, kind, now) {
-    /* 挥手切换礼物后的短时间内不再判定手型，避免移动中张掌误触发散开 */
-    if (now < swipeSuppressUntil) { stableCount = 0; return; }
-    if (want === 2) {
-      if (now <= pinchCool) return;
-      pinchCool = now + 2600;
-      if (window.__TREE__) window.__TREE__.replay();
-      say('✧ 重播动画');
-      return;
+  function executeHold(kind, now) {
+    var cur = treeMode();
+    if (kind === 'fist') {
+      if (cur !== 'TREE') {
+        var okFist = commit('TREE', '握拳持续 2 秒 · 星辰聚合');
+        lastAction = { type: 'hold_fist', from: cur, to: treeMode(), executed: okFist, at: now };
+      } else {
+        lastAction = { type: 'hold_fist', noop: true, at: now };
+      }
+    } else if (kind === 'open') {
+      if (cur !== 'SCATTER') {
+        var okOpen = commit('SCATTER', '张开手掌持续 2 秒 · 星河散开');
+        lastAction = { type: 'hold_open', from: cur, to: treeMode(), executed: okOpen, at: now };
+      } else {
+        lastAction = { type: 'hold_open', noop: true, at: now };
+      }
     }
-    if (want === 0) { stableCount = 0; return; }
-    if (want === stableMode) {
-      if (++stableCount === 2) {
-        if (want === 1) commit('SCATTER', '张开手掌 · 星河散开');
-        else if (want === -1) commit('TREE', '握拳 · 星辰聚合');
-        else if (want === 3 && now > twoCool) {
-          twoCool = now + 2600;
-          if (window.GIFTS && window.GIFTS.gestureOpen) {
-            var r = window.GIFTS.gestureOpen();
-            say('双指并拢 · 打开第 ' + (r.index + 1) + ' 个礼物的照片' +
-              (r.pending ? '（散开中…）' : ''), 2600);
-          }
+  }
+
+  function pushTrajectory(cue, now) {
+    swipe.hist.push({ x: cue.x, y: cue.y, t: now });
+    while (swipe.hist.length && now - swipe.hist[0].t > CFG.SWIPE_WINDOW_MS) swipe.hist.shift();
+  }
+
+  /* 滑动触发后，必须等冷却结束且手掌重新稳定，才重新允许下一次滑动 */
+  function trySwipeRearm(now, ar) {
+    if (swipe.armed || now < swipe.lockUntil) return;
+    var pts = [], i, p, cutoff = now - CFG.SWIPE_STABLE_MS;
+    for (i = 0; i < swipe.hist.length; i++) {
+      p = swipe.hist[i];
+      if (p.t >= cutoff) pts.push(p);
+    }
+    if (pts.length < 3 || (now - pts[0].t) < 100) return;
+    var minx = 1e9, maxx = -1e9, miny = 1e9, maxy = -1e9;
+    for (i = 0; i < pts.length; i++) {
+      p = pts[i];
+      var ax = p.x * ar;
+      if (ax < minx) minx = ax;
+      if (ax > maxx) maxx = ax;
+      if (p.y < miny) miny = p.y;
+      if (p.y > maxy) maxy = p.y;
+    }
+    if (maxx - minx <= CFG.SWIPE_STABLE_TOL && maxy - miny <= CFG.SWIPE_STABLE_TOL) {
+      swipe.armed = true;
+      swipe.hist.length = 0;
+    }
+  }
+
+  /* 手掌中心轨迹 → 水平滑动。左右方向都算有效（按 P10 规则都切到「下一个」礼物）。
+     返回 { dir(屏幕方向 +1右/-1左), dx, dy, two } 或 0。 */
+  function detectSwipe(now, isTwoNow, twoActive) {
+    if (!swipe.armed || swipe.hist.length < 4) return 0;
+    var a = swipe.hist[0], b = swipe.hist[swipe.hist.length - 1];
+    if (b.t - a.t < CFG.SWIPE_MIN_SPAN_MS) return 0;
+    var dx = b.x - a.x, dy = b.y - a.y;
+    if (Math.abs(dx) < CFG.SWIPE_DX_MIN || Math.abs(dx) < Math.abs(dy) * CFG.SWIPE_DY_RATIO) return 0;
+    swipe.armed = false;
+    swipe.lockUntil = now + CFG.SWIPE_COOLDOWN_MS;
+    swipe.hist.length = 0;
+    var dir = (-dx > 0) ? 1 : -1;   /* 前置摄像头原始帧未镜像：屏幕右 = 原始帧 x 减小 */
+    lastSwipe = dir;
+    return { dir: dir, dx: dx, dy: dy, two: !!(isTwoNow || twoActive) };
+  }
+
+  /* 真实帧与调试帧共用的处理入口：关键点 → 分类 → 状态机 → 页面动作 */
+  function handleLandmarks(lm, now, aspect) {
+    var r = analyze(lm, aspect);
+    previewLM = lm;
+    lastSeen = now;
+    previewOpen = r.ext;
+    if (!r.valid) return { valid: false };
+
+    var middle = lm[12];
+    if (window.__PARALLAX__) {
+      try { window.__PARALLAX__(1 - (lm[0].x + middle.x) / 2, (lm[0].y + middle.y) / 2); } catch (e) { }
+    }
+    var cue = { x: (lm[0].x + lm[9].x) / 2, y: (lm[0].y + lm[9].y) / 2 };
+    var ar = r.aspect;
+    pushTrajectory(cue, now);
+
+    /* 预热/启动阶段：只检测与预览，不积累任何持续计时或滑动 */
+    if (now < armedAt) {
+      resetTrackingState();
+      previewKind = r.kind || '';
+      pushTrajectory(cue, now);
+      return { warmup: true, kind: r.kind, want: r.want };
+    }
+    /* 长时间无帧（标签页挂起、定时器停摆、视频卡顿）视为识别中断，重新开始 */
+    if (lastFrameAt && now - lastFrameAt > CFG.FRAME_GAP_MS) {
+      resetTrackingState();
+      pushTrajectory(cue, now);
+    }
+    lastFrameAt = now;
+
+    var isTwoNow = (r.kind === 'two');
+    if (isTwoNow) lastTwoAt = now;
+    var twoActive = isTwoNow || (lastTwoAt > 0 && now - lastTwoAt <= CFG.TWO_ACTIVE_MS);
+    two.active = twoActive;
+
+    if (!isTwoNow) {
+      resetTwoStill();
+      if (two.latch && (now - lastTwoAt) > CFG.TWO_ACTIVE_MS) two.latch = false;
+    } else if (!two.stillRef) {
+      two.stillRef = { x: cue.x, y: cue.y };
+      two.stillSince = now;
+    } else if (Math.hypot((cue.x - two.stillRef.x) * ar, cue.y - two.stillRef.y) > CFG.TWO_STILL_TOL) {
+      /* 双指姿态下移动超过抖动容差：本次静止计时作废，重新计时（也避免慢速滑动被误当静止开盒） */
+      two.stillRef = { x: cue.x, y: cue.y };
+      two.stillSince = now;
+    }
+    twoProgress = (isTwoNow && !two.latch && two.stillSince) ? Math.min(1, (now - two.stillSince) / CFG.TWO_STILL_MS) : 0;
+
+    trySwipeRearm(now, ar);
+    var sw = swipe.armed ? detectSwipe(now, isTwoNow, twoActive) : 0;
+    previewKind = r.kind || '';
+
+    /* 1) 横向滑动优先于静止判定：双指并拢滑动 = 下一个并打开；普通滑动 = 下一个不打开 */
+    if (sw) {
+      resetHold();
+      resetTwoStill();
+      var dir = sw.dir, res = null, action = null;
+      var isTwoSwipe = !!sw.two;
+      if (isTwoSwipe) two.latch = true;  /* 同一轮双指不松开，不再触发静止开盒 */
+      var giftReady = isGiftReady();
+      if (giftReady && window.GIFTS && window.GIFTS.gestureNext) {
+        res = window.GIFTS.gestureNext(isTwoSwipe);
+      }
+      if (res && res.ok) {
+        action = {
+          type: isTwoSwipe ? 'two_swipe' : 'swipe', dir: dir,
+          index: res.index, slot: res.slot, opened: !!res.opened, at: now
+        };
+        if (isTwoSwipe) {
+          say('双指' + (dir > 0 ? '右滑' : '左滑') + ' · 第 ' + (res.index + 1) + ' / 20 个礼物并打开', 2600);
+        } else {
+          say((dir > 0 ? '向右' : '向左') + '滑 · 第 ' + (res.index + 1) + ' / 20 个礼物（不打开）', 2200);
+        }
+      } else {
+        action = {
+          type: isTwoSwipe ? 'two_swipe' : 'swipe', dir: dir,
+          refused: res ? (res.reason || 'refused') : (giftReady ? 'no_gifts_api' : 'not_gift_ready'), at: now
+        };
+        if (!giftReady) say('先散开圣诞树，再操作礼物', 2200);
+      }
+      lastAction = action;
+      previewKind = r.kind || '';
+      return { action: action, kind: r.kind, want: r.want };
+    }
+
+    /* 2) 双指并拢静止：打开当前 cursor 礼盒（不切换索引）；latch 防止保持期间重复打开 */
+    if (isTwoNow && !two.latch && swipe.armed && two.stillSince && (now - two.stillSince) >= CFG.TWO_STILL_MS) {
+      two.latch = true;
+      resetTwoStill();
+      var giftReady2 = isGiftReady();
+      var gr = null;
+      if (giftReady2 && window.GIFTS && window.GIFTS.gestureOpen) gr = window.GIFTS.gestureOpen();
+      if (gr && gr.ok) {
+        lastAction = { type: 'two_still', index: gr.index, slot: gr.slot, opened: true, at: now };
+        say('双指并拢静止 · 打开第 ' + (gr.index + 1) + ' 个礼物的照片', 2600);
+      } else {
+        lastAction = {
+          type: 'two_still',
+          refused: gr ? (gr.reason || 'refused') : (giftReady2 ? 'no_gifts_api' : 'not_gift_ready'), at: now
+        };
+        if (!giftReady2) say('先散开圣诞树，再操作礼物', 2000);
+      }
+      return { action: lastAction, kind: r.kind, want: r.want };
+    }
+
+    /* 3) 握拳 / 张开手掌：必须连续保持 2 秒；中途改变/丢失即清零；一次保持只执行一次 */
+    var treeKind = (!twoActive && (r.kind === 'fist' || r.kind === 'open')) ? r.kind : '';
+    if (!treeKind) {
+      resetHold();
+    } else {
+      if (hold.kind !== treeKind) {
+        hold.kind = treeKind; hold.since = now; hold.lastAt = now; hold.consumed = false;
+      } else if (now - hold.lastAt > CFG.FRAME_GAP_MS) {
+        hold.since = now; hold.lastAt = now; hold.consumed = false;
+      } else {
+        hold.lastAt = now;
+      }
+      holdProgress = hold.consumed ? 0 : Math.min(1, (now - hold.since) / CFG.HOLD_MS);
+      if (!hold.consumed && (now - hold.since) >= CFG.HOLD_MS) {
+        hold.consumed = true;
+        holdProgress = 0;
+        executeHold(treeKind, now);
+      }
+    }
+
+    /* 4) 保留原捏合重播（最低优先级，不与握拳/双指/张掌抢占） */
+    if (r.kind === 'pinch' && !twoActive) {
+      pinchFrames++;
+      if (pinchFrames >= 2 && now > pinchCool) {
+        pinchCool = now + CFG.PINCH_COOL_MS;
+        if (!isPhotosOpen() && window.__TREE__ && window.__TREE__.replay) {
+          window.__TREE__.replay();
+          lastAction = { type: 'pinch_replay', at: now };
+          say('✧ 重播动画');
         }
       }
-    } else { stableMode = want; stableCount = 1; }
+    } else {
+      pinchFrames = 0;
+    }
+    return { action: null, kind: r.kind, want: r.want, twoActive: twoActive };
   }
 
-  function tick() {
-    /* 非 live 直接结束 rAF 链，避免重复开启时叠出两条链（同一时间戳会被 MediaPipe 拒绝） */
-    if (state !== 'live' || !landmarker || rebuilding) { loop._running = false; return; }
-    requestAnimationFrame(tick);
-
-    if (pendingMode && !isIntro()) {
-      var m = pendingMode, lb = pendingLabel;
-      pendingMode = null;
-      commit(m, lb);
-    }
+  function tick(frameTs) {
+    rafId = 0;
+    /* 非 live / 隐藏 / 重建时直接结束 rAF 链，避免重复开启时叠出两条链（同一时间戳会被 MediaPipe 拒绝） */
+    if (state !== 'live' || !landmarker || rebuilding || paused || document.hidden) { loop._running = false; return; }
+    rafId = requestAnimationFrame(tick);
 
     if (el.video.readyState < 2 || !el.video.videoWidth) return;
-    var now = performance.now();
-    if (now - lastDetect < 50) return;
+    var now = (typeof frameTs === 'number' && frameTs > 0) ? frameTs : performance.now();
+    if (now - lastDetect < detectInterval) return;
     if (el.video.currentTime === lvt) return;
     lastDetect = now;
     lvt = el.video.currentTime;
@@ -5102,7 +5605,7 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
     var ts = Math.max(lastTs + 1, Math.round(now));
     lastTs = ts;
 
-    var res;
+    var res, t0 = performance.now();
     try {
       res = landmarker.detectForVideo(el.video, ts);
       detectErrors = 0;
@@ -5115,8 +5618,23 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
       if (detectErrors >= 3) rebuild();
       return;
     }
+    var cost = performance.now() - t0;
+    if (cost > 0) {
+      /* P10.2：按实测 detect 耗时自适应 32–66ms 间隔（60Hz rAF 下约 30 / 20 / 15FPS 档）：
+         成本 ≤16ms 选 ~32ms（30FPS）；≤34ms 选 ~47ms（20FPS）；更高选 ~64ms，优先保证树/礼物动画流畅。
+         间隔略低于 rAF 帧间隔倍数，避免抖动导致多跳一帧；不修改任何手势确认时间、阈值或优先级。 */
+      detectCostEma = detectCostEma ? detectCostEma * 0.82 + cost * 0.18 : cost;
+      var wanted = detectCostEma <= 16 ? 32 : (detectCostEma <= 34 ? 47 : 64);
+      detectInterval = Math.max(DETECT_MIN_MS, Math.min(DETECT_MAX_MS, wanted));
+    }
     diag.frames++;
     if (!res || !res.landmarks || !res.landmarks.length) {
+      /* 手部离开或识别丢失：未完成的持续计时、双指静止与滑动轨迹全部清除 */
+      resetTrackingState();
+      previewLM = null;
+      previewKind = '';
+      previewOpen = 0;
+      lastSeen = 0;
       if (state === 'live' && now - enableAt > 9000 && diag.frames < 3) {
         say('摄像头画面未就绪，可关掉重开手势', 3600);
       }
@@ -5125,25 +5643,13 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
     diag.hands++;
 
     var lm = res.landmarks[0];
-    previewLM = lm;
-    lastSeen = now;
-    var middle = lm[12];
-    if (window.__PARALLAX__) window.__PARALLAX__(1 - (lm[0].x + middle.x) / 2, (lm[0].y + middle.y) / 2);
-
-    /* 手掌向右挥 → 下一个礼物，向左挥 → 上一个；命中后短暂抑制手型意图 */
-    var sw = trackSwipe(lm, now);
-    if (sw && window.GIFTS && window.GIFTS.gestureMove) {
-      var gm = window.GIFTS.gestureMove(sw);
-      say((sw > 0 ? '向右' : '向左') + ' · 第 ' + (gm.index + 1) + ' / 20 个礼物', 2200);
-    }
-
-    var r = analyze(lm);
-    previewOpen = r.ext;
-    previewKind = r.kind || (r.ext > 1.5 ? 'open?' : (r.ext < 1.45 ? 'fist?' : ''));
-    applyWant(r.want, r.kind, now);
+    var aspect = (el.video.videoWidth && el.video.videoHeight) ? (el.video.videoWidth / el.video.videoHeight) : (4 / 3);
+    handleLandmarks(lm, now, aspect);
   }
 
   GESTURE.init = function () {
+    if (GESTURE._inited) return;
+    GESTURE._inited = true;
     el.btn = document.getElementById('v176-gesture');
     el.toast = document.getElementById('gesture-toast');
     el.preview = document.getElementById('gesture-preview');
@@ -5155,13 +5661,19 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
       if (state === 'live' || state === 'loading') disable();
       else enable();
     };
-    window.addEventListener('pagehide', function () { disable(true); });
+    /* pagehide / visibilitychange 在 enable 时绑定、disable/destroy 时解绑，避免重复监听与泄漏 */
   };
 
   GESTURE.enable = enable;
   GESTURE.disable = disable;
+  GESTURE.destroy = function () {
+    disable(true);
+    if (el.btn) el.btn.onclick = null;
+    GESTURE._inited = false;
+  };
   GESTURE.getState = function () { return state; };
   GESTURE.diag = function () {
+    var now = performance.now();
     return {
       state: state, camera: diag.camera,
       videoReady: !!(el.video && el.video.readyState >= 2 && el.video.videoWidth),
@@ -5169,43 +5681,69 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
       model: diag.model, delegation: delegation,
       frames: diag.frames, hands: diag.hands, errors: diag.errors,
       detectErrors: detectErrors, lastError: lastError,
-      loopRunning: !!loop._running, rebuilding: rebuilding,
-      pendingMode: pendingMode,
-      lastSwipe: lastSwipe, swipeHist: swipeHist.length,
+      loopRunning: !!loop._running, rebuilding: rebuilding, paused: paused,
+      previewOn: previewOn, previewRunning: !!previewRaf,
+      detectIntervalMs: detectInterval, detectCostEmaMs: Math.round(detectCostEma * 10) / 10,
+      hiddenPauses: diag.hiddenPauses || 0, hiddenResumes: diag.hiddenResumes || 0,
+      armed: state === 'live' && now >= armedAt,
+      warmupLeftMs: state === 'live' ? Math.max(0, Math.round(armedAt - now)) : 0,
+      lastSeenAgoMs: lastSeen ? Math.round(now - lastSeen) : -1,
+      hold: { kind: hold.kind, elapsedMs: hold.since ? Math.round(now - hold.since) : 0, consumed: hold.consumed, active: !!hold.kind && !hold.consumed },
+      two: { active: two.active, stillMs: two.stillSince ? Math.round(now - two.stillSince) : 0, latch: two.latch },
+      swipe: { armed: swipe.armed, cooldownMs: Math.max(0, Math.round(swipe.lockUntil - now)), hist: swipe.hist.length, lastDir: lastSwipe },
+      lastAction: lastAction,
+      thresholds: {
+        HOLD_MS: CFG.HOLD_MS, TWO_GAP_MAX: CFG.TWO_GAP_MAX, TWO_STILL_MS: CFG.TWO_STILL_MS,
+        SWIPE_DX_MIN: CFG.SWIPE_DX_MIN, SWIPE_COOLDOWN_MS: CFG.SWIPE_COOLDOWN_MS
+      },
       cursor: window.GIFTS && window.GIFTS.gestureCursor ? window.GIFTS.gestureCursor() : -1
     };
   };
-  /* 调试：合成关键点验证识别判定与场景切换 */
   GESTURE.analyze = analyze;
-  GESTURE.feed = function (lm, times) {
-    var r = analyze(lm);
-    previewLM = lm; previewOpen = r.ext; previewKind = r.kind;
-    lastSeen = performance.now();
-    for (var i = 0; i < (times || 2); i++) applyWant(r.want, r.kind, performance.now() + i);
-    return {
-      ext: r.ext, extended: r.extended, pinch: r.pinch, twoGap: r.twoGap,
-      kind: r.kind, want: r.want,
-      mode: window.__TREE__ ? window.__TREE__.getMode() : ''
-    };
-  };
-  /* 调试：合成一段手掌位移，走与真实帧相同的挥手判定 */
-  GESTURE.feedSwipe = function (screenDir) {
-    var now = performance.now();
-    swipeCool = 0; swipeHist.length = 0;
-    var rawDir = -screenDir;           // 屏幕右 = 原始帧 x 减小
-    for (var i = 0; i < 5; i++) {
-      swipeHist.push({ x: 0.5 + rawDir * 0.05 * i, y: 0.5, t: now - 400 + i * 100 });
+
+  /* 调试 / 自动化测试入口：与真实帧共用 handleLandmarks，仅用于 MOCK 验证；不得用于冒充真实摄像头 */
+  GESTURE._test = {
+    cfg: CFG,
+    feedFrame: function (lm, now, aspect) {
+      return handleLandmarks(lm, now, typeof aspect === 'number' ? aspect : 4 / 3);
+    },
+    lost: function () {
+      resetTrackingState();
+      previewLM = null;
+      previewKind = '';
+      previewOpen = 0;
+      lastSeen = 0;
+    },
+    reset: function (now) {
+      resetTrackingState();
+      lastAction = null;
+      pinchCool = 0;
+      pinchFrames = 0;
+      lastKind = '';
+      lastSeen = 0;
+      previewLM = null;
+      previewKind = '';
+      previewOpen = 0;
+      armedAt = typeof now === 'number' ? now : 0;
+      lastFrameAt = 0;
+      diag.camera = true;
+      diag.frames = 0;
+      diag.hands = 0;
+      diag.errors = 0;
+      detectErrors = 0;
+      lastError = '';
+    },
+    setArmedAt: function (t) { armedAt = +t || 0; },
+    getState: function () {
+      return {
+        hold: { kind: hold.kind, since: hold.since, lastAt: hold.lastAt, consumed: hold.consumed },
+        two: { active: two.active, stillSince: two.stillSince, latch: two.latch },
+        swipe: { armed: swipe.armed, lockUntil: swipe.lockUntil, hist: swipe.hist.length, lastDir: lastSwipe },
+        lastAction: lastAction
+      };
     }
-    var fake = { 0: { x: 0.5 + rawDir * 0.2, y: 0.5 }, 9: { x: 0.5 + rawDir * 0.2, y: 0.5 } };
-    var d = trackSwipe(fake, now);
-    if (d && window.GIFTS && window.GIFTS.gestureMove) {
-      var r = window.GIFTS.gestureMove(d);
-      return { dir: d, index: r.index, slot: r.slot };
-    }
-    return { dir: d };
   };
 })();
-
 /* ===== src/music.js ===== */
 /* ==========================================================================
    music.js — 背景音乐（仿酷狗播放键）+ 自定义歌曲替换
