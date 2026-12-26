@@ -4624,6 +4624,94 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
   PHOTOS.get = function (slot) { return store[slot] || null; };
   PHOTOS.count = function () { return Object.keys(store).length; };
 
+  /* ---------------- [P12] 云端大厅照片同步 / 权限辅助 ---------------- */
+  function SBof() { return window.SUPACLOUD || {}; }
+  function CMof() { return window.CLOUDMEDIA || {}; }
+  function cloudReady() {
+    var CM = CMof();
+    return !!(CM.canUse && CM.canUse());
+  }
+  function hallReadable() {
+    var SB = SBof();
+    var CM = CMof();
+    return !!(SB.mode === 'cloud' && SB.client && CM.listHallPhotos);
+  }
+  function isAdminUser() {
+    var SB = SBof();
+    return !!(SB.isAdmin && SB.isAdmin());
+  }
+  function myUid() {
+    var SB = SBof();
+    return (SB.user && SB.user.id) || '';
+  }
+  function cloudErrText(e, slot) {
+    if (!e) return '未知错误';
+    if (e.code === 'SLOT_OCCUPIED') {
+      return isAdminUser()
+        ? '第 ' + slot + ' 个礼物盒的照片属于其他成员，替换/删除失败'
+        : '第 ' + slot + ' 个礼物盒已有其他成员的照片，请换一个空位（管理员可替换任意槽位）';
+    }
+    var m = e.message || (e.error && e.error.message) || String(e);
+    if (/row-level security|permission denied|not authorized|42501|new row violates/i.test(m)) {
+      return '权限不足或被云端安全策略拒绝：请确认账号已通过审核，管理员/超级管理员可管理全部大厅照片';
+    }
+    return m;
+  }
+  function canEditRecord(r) {
+    if (!r) return true;
+    if (!r.remote) return true;
+    return !!(isAdminUser() || (r.owner_id && r.owner_id === myUid()));
+  }
+
+  /* 从云端拉取全局 20 槽大厅照片并合并到本地展示：
+   *  - 云端有记录且本地没有 / 本地已同步 / 云端更新：以云端为准；
+   *  - 本地有尚未同步成功的照片：保留本地，不丢用户刚拍的照片。 */
+  PHOTOS.refreshCloud = function () {
+    var CM = CMof();
+    if (!hallReadable()) { renderManage(); return Promise.resolve(false); }
+    return CM.listHallPhotos().then(function (r) {
+      if (!r || !r.ok) {
+        console.warn('[photos] 读取云端大厅照片失败', r && r.error);
+        renderManage();
+        return false;
+      }
+      var seen = {};
+      (r.rows || []).forEach(function (row) {
+        var slot = 'g' + row.slot;
+        if (!(row.slot >= 1 && row.slot <= SLOTS)) return;
+        seen[slot] = true;
+        var cloudTs = Date.parse(row.created_at) || 0;
+        var cur = store[slot];
+        if (cur && !cur.remote && !cur.synced && (cur.ts || 0) > cloudTs) return;
+        setRecord(slot, {
+          slot: slot,
+          url: row.publicUrl,
+          name: row.file_name || ('大厅照片 ' + row.slot),
+          w: row.width || null,
+          h: row.height || null,
+          ts: cloudTs,
+          remote: true,
+          synced: true,
+          cloudId: row.id,
+          owner_id: row.owner_id || '',
+          storage_path: row.storage_path || ''
+        });
+      });
+      Object.keys(store).forEach(function (k) {
+        if (store[k] && store[k].remote && !seen[k]) {
+          if (store[k].url) { try { URL.revokeObjectURL(store[k].url); } catch (e2) { } }
+          delete store[k];
+        }
+      });
+      renderManage();
+      return true;
+    }).catch(function (e) {
+      console.warn('[photos] 读取云端大厅照片异常', e);
+      renderManage();
+      return false;
+    });
+  };
+
   function upload(slot, file) {
     if (busy) return;
     if (!slot) {
@@ -4631,21 +4719,35 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
       for (var i = 1; i <= SLOTS; i++) { if (!store['g' + i]) { free = 'g' + i; break; } }
       slot = free || 'g1';
     }
+    var target = String(slot);
     busy = true;
     toast('正在处理照片…', 8000);
     process(file).then(function (r) {
-      var rec = { slot: slot, blob: r.blob, name: r.name, w: r.w, h: r.h, ts: Date.now() };
+      var rec = { slot: target, blob: r.blob, name: r.name, w: r.w, h: r.h, ts: Date.now(), synced: false };
       return dbPut(rec).catch(function () { return null; }).then(function () {
-        setRecord(slot, rec);
+        setRecord(target, rec);
         renderManage();
-        toast(dbOK ? ('已放入第 ' + slot.slice(1) + ' 个礼物盒') : ('已放入第 ' + slot.slice(1) + ' 个礼物盒（本地存储不可用，刷新后不保留）'), 3200);
-        /* [P4-B/B-5] 可选云端同步：仅当 CLOUDMEDIA 显式启用且用户 approved 时执行，
-         * 失败静默降级，绝不影响已完成的本地保存与展示。 */
+        toast(dbOK ? ('已放入第 ' + target.slice(1) + ' 个礼物盒') : ('已放入第 ' + target.slice(1) + ' 个礼物盒（本地存储不可用，刷新后不保留）'), 3200);
+        /* [P12] 云端同步：已通过审核用户启用后真实写入 public.photos + Storage；
+         * 管理员/超级管理员可替换任意槽位；失败给出明确提示，不再静默吞掉。 */
         try {
-          var CM = window.CLOUDMEDIA;
-          if (CM && CM.canUse && CM.canUse()) {
-            CM.uploadPhoto(rec).then(function (cr) {
-              if (cr && cr.ok) toast('照片已同步到云端', 2200);
+          var CM = CMof();
+          if (cloudReady() && CM.uploadPhoto) {
+            return CM.uploadPhoto(rec).then(function (cr) {
+              if (cr && cr.ok) {
+                rec.synced = true;
+                rec.owner_id = myUid();
+                rec.cloudId = cr.cloudId || '';
+                rec.storage_path = cr.path || '';
+                setRecord(target, rec);
+                renderManage();
+                toast('第 ' + target.slice(1) + ' 个礼物盒已上传到大厅（云端）', 2600);
+              } else {
+                toast('已保存到本机，但同步大厅失败：' + cloudErrText(cr && cr.error, target.slice(1)), 5200);
+              }
+              return cr;
+            }, function (e) {
+              toast('已保存到本机，但同步大厅失败：' + cloudErrText(e, target.slice(1)), 5200);
             });
           }
         } catch (e) { }
@@ -4657,17 +4759,34 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
   PHOTOS.upload = upload;
 
   function remove(slot) {
-    dbDel(slot).then(function () {
-      if (store[slot] && store[slot].url) URL.revokeObjectURL(store[slot].url);
-      delete store[slot];
-      renderManage();
-      toast('已删除该礼物盒中的照片');
-      /* [P4-B/B-5] 可选云端同步删除（非阻塞） */
-      try {
-        var CM = window.CLOUDMEDIA;
-        if (CM && CM.canUse && CM.canUse()) CM.removePhoto(slot);
-      } catch (e) { }
-    }).catch(function () { toast('删除失败'); });
+    var target = String(slot);
+    var cur = store[target];
+    var finishLocal = function (msg) {
+      return dbDel(target).then(function () {
+        if (store[target] && store[target].url) { try { URL.revokeObjectURL(store[target].url); } catch (e2) { } }
+        delete store[target];
+        renderManage();
+        if (window.GIFTS && window.GIFTS.closeCurrent && openBox && openBox.slot === target) PHOTOS.hide(false);
+        toast(msg || '已删除该礼物盒中的照片');
+      });
+    };
+    var CM = CMof();
+    /* 云端远端记录（尤其管理员删除他人照片）：必须先确认云端删除成功，避免界面假删除 */
+    if (cur && cur.remote && cloudReady() && CM.removePhoto) {
+      CM.removePhoto(target).then(function (cr) {
+        if (!cr || !cr.ok) { toast('删除失败：' + cloudErrText(cr && cr.error, target.slice(1)), 5000); return; }
+        finishLocal(cr.storageError ? '数据库记录已删除，但旧文件清理失败' : '已从大厅删除第 ' + target.slice(1) + ' 个礼物盒照片');
+      }, function (e) { toast('删除失败：' + cloudErrText(e, target.slice(1)), 5000); });
+      return;
+    }
+    finishLocal().catch(function () { toast('删除失败'); }).then(function () {
+      /* 仅对已同步过的本机记录尝试云端删除，避免误删云端其他成员的同槽位照片 */
+      if (cloudReady() && CM.removePhoto && cur && cur.synced && !cur.remote) {
+        CM.removePhoto(target).then(function (cr) {
+          if (cr && !cr.ok) toast('本机已删除，但云端同步删除失败：' + cloudErrText(cr && cr.error, target.slice(1)), 5000);
+        }, function () { });
+      }
+    });
   }
 
   /* ---------------- 管理面板 ---------------- */
@@ -4678,15 +4797,20 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
     for (var i = 1; i <= SLOTS; i++) {
       var slot = 'g' + i;
       var r = store[slot];
+      var canEdit = canEditRecord(r);
       html += '<div class="mg-item' + (r ? ' has' : '') + '">';
       if (r) html += '<img class="mg-thumb" src="' + r.url + '" alt="" />';
       else html += '<div class="mg-thumb empty">' + (i < 10 ? '0' + i : i) + '</div>';
       html += '<div class="mg-meta">';
-      html += '<div class="mg-name">' + (i < 10 ? '0' + i : i) + '　' + (r ? escapeHtml(r.name) : '等待回忆') + '</div>';
-      html += '<div class="mg-tag">' + (r ? '已绑定照片' : '默认惊喜') + '</div>';
+      html += '<div class="mg-name">' + (i < 10 ? '0' + i : i) + '　' + (r ? escapeHtml(r.name || ('照片 ' + i)) : '等待回忆') + '</div>';
+      html += '<div class="mg-tag">' + (r ? (r.remote && !canEdit ? '其他成员照片' : '已绑定照片') : '默认惊喜') + '</div>';
       html += '<div class="mg-acts">';
-      html += '<button class="mg-btn" data-act="up" data-slot="' + slot + '">' + (r ? '替换' : '上传') + '</button>';
-      if (r) html += '<button class="mg-btn danger" data-act="del" data-slot="' + slot + '">删除</button>';
+      if (canEdit) {
+        html += '<button class="mg-btn" data-act="up" data-slot="' + slot + '">' + (r ? '替换' : '上传') + '</button>';
+        if (r) html += '<button class="mg-btn danger" data-act="del" data-slot="' + slot + '">删除</button>';
+      } else {
+        html += '<span class="mg-tag">仅本人/管理员可管理</span>';
+      }
       html += '</div></div></div>';
     }
     list.innerHTML = html;
@@ -4700,6 +4824,7 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
 
   PHOTOS.openManage = function () {
     renderManage();
+    if (hallReadable()) { try { PHOTOS.refreshCloud(); } catch (e) { } }
     el.mg.classList.add('open');
   };
   PHOTOS.closeManage = function () { el.mg.classList.remove('open'); };
@@ -4712,7 +4837,7 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
       el.frame.style.display = '';
       el.surprise.style.display = 'none';
       el.img.src = r.url;
-      var nm = r.name.replace(/\.[a-z0-9]+$/i, '');
+      var nm = String(r.name || '照片').replace(/\.[a-z0-9]+$/i, '') || '圣诞回忆';
       el.cap.textContent = nm.length > 26 ? nm.slice(0, 26) + '…' : nm;
     } else {
       el.frame.style.display = 'none';
@@ -4826,6 +4951,10 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
     if (upBtn) upBtn.onclick = function () {
       var free = null;
       for (var i = 1; i <= SLOTS; i++) { if (!store['g' + i]) { free = 'g' + i; break; } }
+      if (!free && cloudReady() && !isAdminUser()) {
+        toast('20 个礼物盒都已有照片，仅管理员/超级管理员可以替换已占用槽位', 4200);
+        return;
+      }
       pendingSlot = free || 'g1';
       el.file.click();
     };
@@ -4848,16 +4977,22 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
       upload(null, f);
     });
 
-    /* 读取已保存的照片 */
+    /* 读取已保存的照片（先本地，若云端授权就绪则合并大厅 20 槽） */
     openDB().then(dbGetAll).then(function (rows) {
       rows.forEach(function (r) {
         if (r && r.blob) setRecord(r.slot, r);
       });
       renderManage();
       if (rows.length) toast('已恢复 ' + rows.length + ' 张照片');
+      if (hallReadable()) {
+        PHOTOS.refreshCloud().then(function (ok) {
+          if (ok) toast('已同步大厅云端照片', 2000);
+        });
+      }
     }).catch(function (e) {
       console.warn('[photos] 本地存储不可用，改用内存保存', e);
       renderManage();
+      if (hallReadable()) PHOTOS.refreshCloud();
     });
   };
 })();
@@ -6710,6 +6845,8 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
     Query.prototype.limit = function (n) { this._params.push('limit=' + (+n || 10)); return this; };
     Query.prototype.update = function (obj) { this._method = 'PATCH'; this._body = obj; return this; };
     Query.prototype.insert = function (obj) { this._method = 'POST'; this._body = obj; return this; };
+    /* [P12] 补全 DELETE：管理员 / 本人云端删除照片必需（原最小子集遗漏） */
+    Query.prototype.delete = function () { this._method = 'DELETE'; return this; };
     Query.prototype.maybeSingle = function () {
       this._single = true;
       return this._run().then(function (r) {
@@ -7395,6 +7532,16 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
     // 未通过审核时禁用上传入口（真正拦截仍由 RLS 完成；这里只做引导）
     var block = SB.mode === 'cloud' && SB.user && !SB.isApproved();
     document.body.classList.toggle('xa-noupload', !!block);
+
+    /* [P12] 已通过审核的账号（含管理员 / 超级管理员）自动启用云端媒体，
+     * 首页照片上传会写入 public.photos + Storage，并同步大厅 20 槽。 */
+    try {
+      var CM = window.CLOUDMEDIA;
+      var allow = SB.mode === 'cloud' && !!SB.user && SB.isApproved();
+      if (CM && CM.enable) CM.enable(!!allow);
+      /* 大厅照片公开可读：无论是否登录都同步云端 20 槽（未登录/未审核只能浏览） */
+      if (SB.mode === 'cloud' && window.PHOTOS && window.PHOTOS.refreshCloud) window.PHOTOS.refreshCloud();
+    } catch (e4) { }
   }
 
   function escapeHtml(s) {
@@ -8600,7 +8747,7 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
   'use strict';
 
   var CM = window.CLOUDMEDIA = window.CLOUDMEDIA || {};
-  CM.version = 'P4-B/B-5';
+  CM.version = 'P4-B/B-5 + P12';
   CM.enabled = false;          // 默认关闭，必须显式 enable(true)
   CM.lastError = null;
   CM.BUCKETS = { photos: 'photos', music: 'music' };
@@ -8637,34 +8784,105 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
     return u + '/' + base + '-' + Date.now() + '.' + ext;
   }
 
-  /* ---------------- 照片：上传 + 写记录 ---------------- */
-  /* 入参 rec: {slot:'g1'|number, blob:Blob, name, w, h, mime}
-   * slot 数字 'g1' → 1。返回 {ok, path, publicUrl, error} */
+  function parseSlot(slot) {
+    if (typeof slot === 'number') return slot;
+    return parseInt(String(slot || '').replace(/^g/, ''), 10);
+  }
+
+  function isAdmin() {
+    return !!(SB().isAdmin && SB().isAdmin());
+  }
+
+  function publicPhotoUrl(c, path) {
+    var pub = c.storage.from(CM.BUCKETS.photos).getPublicUrl(path);
+    return pub && pub.data && pub.data.publicUrl;
+  }
+
+  function cleanupPhotoObject(c, path) {
+    if (!c || !path) return Promise.resolve({ error: null });
+    try {
+      return c.storage.from(CM.BUCKETS.photos).remove([path]).catch(function (e) { return { error: e }; });
+    } catch (e) { return Promise.resolve({ error: e }); }
+  }
+
+  /* ---------------- 照片：上传 / 替换槽位 + 写记录 ----------------
+   * [P12] 20 个礼物盒是全局唯一槽位（public.photos unique(slot)）：
+   *   - 空槽：插入新记录；
+   *   - 已占用：本人或已通过审核的 admin/super_admin 可替换（先传新对象 → 更新记录 → 删旧对象）；
+   *   - 普通用户替换他人槽位：返回 SLOT_OCCUPIED，不上传、不改库。
+   * 入参 rec: {slot:'g1'|number, blob:Blob, name, w, h, mime}
+   * 返回 {ok, path, publicUrl, error} */
   CM.uploadPhoto = function (rec) {
     if (!CM.canUse()) return Promise.resolve({ ok: false, skipped: true, error: fail('NOT_ENABLED', '云端未启用') });
     if (!rec || !rec.blob) return Promise.resolve({ ok: false, error: fail('NO_BLOB') });
-    var slotNum = typeof rec.slot === 'number' ? rec.slot : parseInt(String(rec.slot || '').replace(/^g/, ''), 10);
+    var slotNum = parseSlot(rec.slot);
     if (!(slotNum >= 1 && slotNum <= 20)) return Promise.resolve({ ok: false, error: fail('BAD_SLOT', 'slot 必须 1..20') });
     var path = objectPath('photos', rec.name || ('photo' + slotNum));
     var c = client();
+    var admin = isAdmin();
+    var contentType = rec.blob.type || rec.mime || 'image/jpeg';
     return c.storage.from(CM.BUCKETS.photos).upload(path, rec.blob, {
-      contentType: rec.blob.type || rec.mime || 'image/jpeg', upsert: false
+      contentType: contentType, upsert: false
     }).then(function (up) {
       if (up && up.error) return { ok: false, error: up.error };
-      return c.from('photos').insert({
-        slot: slotNum,
-        owner_id: uid(),
-        storage_path: path,
-        file_name: rec.name || null,
-        width: rec.w || null,
-        height: rec.h || null,
-        mime: rec.blob.type || rec.mime || null
-      }).then(function (ins) {
-        if (ins && ins.error) return { ok: false, error: ins.error, path: path };
-        var pub = c.storage.from(CM.BUCKETS.photos).getPublicUrl(path);
-        return { ok: true, path: path, publicUrl: pub && pub.data && pub.data.publicUrl, error: null };
+      return c.from('photos').select('id,owner_id,storage_path').eq('slot', slotNum).maybeSingle().then(function (q) {
+        if (q && q.error) {
+          return cleanupPhotoObject(c, path).then(function () { return { ok: false, error: q.error, path: path }; });
+        }
+        var existing = q && q.data;
+        var fields = {
+          owner_id: uid(),
+          storage_path: path,
+          file_name: rec.name || null,
+          width: rec.w || null,
+          height: rec.h || null,
+          mime: contentType
+        };
+        if (!existing) {
+          fields.slot = slotNum;
+          return c.from('photos').insert(fields).then(function (ins) {
+            if (ins && ins.error) return cleanupPhotoObject(c, path).then(function () { return { ok: false, error: ins.error, path: path }; });
+            return { ok: true, path: path, slot: slotNum, publicUrl: publicPhotoUrl(c, path), error: null, replaced: false };
+          });
+        }
+        if (existing.owner_id !== uid() && !admin) {
+          return cleanupPhotoObject(c, path).then(function () {
+            return { ok: false, error: fail('SLOT_OCCUPIED', '第 ' + slotNum + ' 个槽位已有其他成员的照片'), slot: slotNum };
+          });
+        }
+        var oldPath = existing.storage_path;
+        return c.from('photos').update(fields).eq('id', existing.id).then(function (upd) {
+          if (upd && upd.error) return cleanupPhotoObject(c, path).then(function () { return { ok: false, error: upd.error, path: path }; });
+          var rows = Array.isArray(upd && upd.data) ? upd.data : [];
+          if (!rows.length) {
+            return cleanupPhotoObject(c, path).then(function () {
+              return { ok: false, error: fail('UPDATE_BLOCKED', '数据库拒绝了照片槽位更新（权限不足）'), path: path };
+            });
+          }
+          return cleanupPhotoObject(c, oldPath).then(function (rm) {
+            return { ok: true, path: path, slot: slotNum, publicUrl: publicPhotoUrl(c, path), error: null, replaced: true,
+                     storageError: (rm && rm.error) || null };
+          });
+        });
       });
     }).catch(function (e) { return { ok: false, error: e }; });
+  };
+
+  /* 列出全部 20 槽大厅照片（RLS: photos_select using true；附带 publicUrl）。
+   * 供首页礼物盒与管理员 A5 大厅照片管理共用；公开可读（游客也能看到大厅照片），
+   * 写入/删除仍必须经过 canUse() + RLS 双重校验。 */
+  CM.listHallPhotos = function () {
+    if (!(SB().mode === 'cloud' && client())) {
+      return Promise.resolve({ ok: false, skipped: true, rows: [], error: fail('NOT_ENABLED') });
+    }
+    var c = client();
+    return c.from('photos').select('id,slot,owner_id,storage_path,file_name,width,height,mime,created_at')
+      .order('slot', { ascending: true }).then(function (r) {
+        if (r && r.error) return { ok: false, rows: [], error: r.error };
+        var rows = (r && r.data) || [];
+        rows.forEach(function (row) { row.publicUrl = publicPhotoUrl(c, row.storage_path); });
+        return { ok: true, rows: rows, error: null };
+      }).catch(function (e) { return { ok: false, rows: [], error: e }; });
   };
 
   /* 列出当前用户的云端照片记录（RLS 决定可见性），附带 publicUrl */
@@ -8675,30 +8893,86 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
       .eq('owner_id', uid()).order('slot', { ascending: true }).then(function (r) {
         if (r && r.error) return { ok: false, rows: [], error: r.error };
         var rows = (r && r.data) || [];
-        rows.forEach(function (row) {
-          var p = c.storage.from(CM.BUCKETS.photos).getPublicUrl(row.storage_path);
-          row.publicUrl = p && p.data && p.data.publicUrl;
-        });
+        rows.forEach(function (row) { row.publicUrl = publicPhotoUrl(c, row.storage_path); });
         return { ok: true, rows: rows, error: null };
       }).catch(function (e) { return { ok: false, rows: [], error: e }; });
   };
 
-  /* 删除照片：先删表记录，再删 Storage 对象（双写尽力而为，失败如实返回） */
+  /* [P12] 管理员（admin / super_admin，已通过审核）可删除任意槽位；
+   * 普通用户只能删除自己的记录；Storage 删除同样受 is_admin() 策略保护。 */
   CM.removePhoto = function (slot) {
     if (!CM.canUse()) return Promise.resolve({ ok: false, skipped: true, error: fail('NOT_ENABLED') });
-    var slotNum = typeof slot === 'number' ? slot : parseInt(String(slot || '').replace(/^g/, ''), 10);
+    var slotNum = parseSlot(slot);
+    if (!(slotNum >= 1 && slotNum <= 20)) return Promise.resolve({ ok: false, error: fail('BAD_SLOT', 'slot 必须 1..20') });
     var c = client();
-    return c.from('photos').select('storage_path').eq('owner_id', uid()).eq('slot', slotNum).maybeSingle()
-      .then(function (r) {
-        var row = r && r.data;
-        if (!row) return { ok: false, error: fail('NOT_FOUND', '云端无该槽位记录') };
-        return c.from('photos').delete().eq('owner_id', uid()).eq('slot', slotNum).then(function (d) {
-          if (d && d.error) return { ok: false, error: d.error };
-          return c.storage.from(CM.BUCKETS.photos).remove([row.storage_path]).then(function (rm) {
-            return { ok: true, removed: [row.storage_path], storageError: (rm && rm.error) || null };
-          });
+    var admin = isAdmin();
+    var q = c.from('photos').select('id,owner_id,storage_path').eq('slot', slotNum);
+    if (!admin) q = q.eq('owner_id', uid());
+    return q.maybeSingle().then(function (r) {
+      if (r && r.error) return { ok: false, error: r.error };
+      var row = r && r.data;
+      if (!row) return { ok: false, error: fail('NOT_FOUND', '云端无该槽位记录或无权删除') };
+      return c.from('photos').delete().eq('id', row.id).then(function (d) {
+        if (d && d.error) return { ok: false, error: d.error };
+        var deleted = Array.isArray(d && d.data) ? d.data.length : -1;
+        if (deleted === 0) return { ok: false, error: fail('DELETE_BLOCKED', '数据库未删除该照片（权限不足）') };
+        if (!row.storage_path) return { ok: true, removed: [], storageError: null, row: row };
+        return c.storage.from(CM.BUCKETS.photos).remove([row.storage_path]).then(function (rm) {
+          return { ok: true, removed: [row.storage_path], row: row, storageError: (rm && rm.error) || null };
         });
-      }).catch(function (e) { return { ok: false, error: e }; });
+      });
+    }).catch(function (e) { return { ok: false, error: e }; });
+  };
+
+  /* [P12] 浏览器端压缩图片（最长边 1600px），供管理员 A5 真实上传使用 */
+  CM.preparePhoto = function (file) {
+    return new Promise(function (resolve, reject) {
+      if (!file) { reject(new Error('未选择文件')); return; }
+      var type = String(file.type || '').toLowerCase();
+      var ext = extOf(file.name);
+      if (file.size > 40 * 1024 * 1024) { reject(new Error('图片超过 40MB，请压缩后再上传')); return; }
+      function decodeImg() {
+        return new Promise(function (res, rej) {
+          var u = URL.createObjectURL(file);
+          var img = new Image();
+          img.onload = function () { res({ src: img, w: img.naturalWidth, h: img.naturalHeight, done: function () { URL.revokeObjectURL(u); } }); };
+          img.onerror = function () {
+            URL.revokeObjectURL(u);
+            rej(new Error(/heic|heif/i.test(type) || /heic|heif/i.test(ext)
+              ? 'HEIC 照片浏览器无法解码：请先截图或转成 JPG 再上传'
+              : '无法读取这张图片，可能已损坏或格式不受支持'));
+          };
+          img.src = u;
+        });
+      }
+      function decode() {
+        if (window.createImageBitmap) {
+          return window.createImageBitmap(file, { imageOrientation: 'from-image' }).catch(function () {
+            return window.createImageBitmap(file).catch(function () { return null; });
+          }).then(function (bmp) {
+            if (bmp) return { src: bmp, w: bmp.width, h: bmp.height, done: function () { try { bmp.close(); } catch (e) { } } };
+            return decodeImg();
+          });
+        }
+        return decodeImg();
+      }
+      decode().then(function (r) {
+        if (!r || !r.w || !r.h) { if (r && r.done) r.done(); throw new Error('无法读取图片尺寸'); }
+        var sc = Math.min(1, 1600 / Math.max(r.w, r.h));
+        var cw = Math.max(1, Math.round(r.w * sc)), ch = Math.max(1, Math.round(r.h * sc));
+        var cv = document.createElement('canvas');
+        cv.width = cw; cv.height = ch;
+        var g = cv.getContext('2d');
+        g.fillStyle = '#1a1026'; g.fillRect(0, 0, cw, ch);
+        g.drawImage(r.src, 0, 0, cw, ch);
+        r.done();
+        var usePng = /png/i.test(type) && cw * ch < 1400 * 1400;
+        cv.toBlob(function (blob) {
+          if (!blob) { reject(new Error('图片处理失败，请换一张试试')); return; }
+          resolve({ blob: blob, w: cw, h: ch, name: file.name || '照片' });
+        }, usePng ? 'image/png' : 'image/jpeg', 0.9);
+      }).catch(reject);
+    });
   };
 
   /* ---------------- 音乐：上传 + 写记录（全场唯一 active） ---------------- */
@@ -9696,6 +9970,43 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
     };
   }
 
+  /* ---------------- [P12] 管理员 / 超管真实大厅照片能力 ---------------- */
+  function cloudMode() {
+    var SB = window.SUPACLOUD || {};
+    return SB.mode === 'cloud';
+  }
+  function realPhotoMode() {
+    var CM = window.CLOUDMEDIA || {};
+    return cloudMode() && viewerInfo().ok && !!(CM.canUse && CM.canUse());
+  }
+  function ensureCloudMedia() {
+    var CM = window.CLOUDMEDIA || {};
+    if (cloudMode() && viewerInfo().ok && CM.enable && !CM.enabled) CM.enable(true);
+  }
+  function refreshHallPhotos() {
+    try { if (window.PHOTOS && window.PHOTOS.refreshCloud) window.PHOTOS.refreshCloud(); } catch (e) { }
+  }
+  function photoErrText(e) {
+    if (!e) return '未知错误';
+    if (e.code === 'SLOT_OCCUPIED') return '该槽位已有其他成员照片';
+    var m = e.message || (e.error && e.error.message) || String(e);
+    if (/row-level security|permission denied|not authorized|42501|new row violates/i.test(m)) {
+      return '权限不足或被 RLS 拒绝：请确认当前账号为已通过审核的管理员 / 超级管理员，且 photos 表与 Storage 权限已部署';
+    }
+    return m;
+  }
+  function ownerLabel(uid) {
+    if (!uid) return '—';
+    try {
+      var R = window.ADMINRPC || {};
+      var rows = (R.rows && R.rows()) || [];
+      for (var i = 0; i < rows.length; i++) {
+        if (rows[i].id === uid) return (rows[i].display_name || rows[i].email || uid) + (rows[i].email ? ' · ' + rows[i].email : '');
+      }
+    } catch (e) { }
+    return uid;
+  }
+
   function initialPlayback() {
     var active = MOCK_MUSIC.filter(function (m) { return m.is_active; })[0] || null;
     return {
@@ -9795,6 +10106,7 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
   var state = EX.state = {
     active: null,
     photoPage: 1, photoSize: 6, photoPreview: null, photoStatus: '', photoError: '',
+    realPhotos: [], realPhotosLoaded: false, realPhotosLoading: false, realPhotoReq: 0, realBusy: false,
     musicPage: 1, musicSize: 6, musicStatus: '', musicError: '',
     logPage: 1, logSize: 8, logKeyword: '', logAction: 'all',
     settingsStatus: '', settingsError: '',
@@ -9852,8 +10164,213 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
     return { ok: true, error: null };
   };
 
+  /* ---------------- [P12] 真实大厅照片：读取 / 上传 / 替换 / 删除 ---------------- */
+  function loadRealPhotos(silent) {
+    var CM = window.CLOUDMEDIA || {};
+    if (!realPhotoMode() || !CM.listHallPhotos) { state.realPhotosLoading = false; render(); return; }
+    var seq = ++state.realPhotoReq;
+    state.realPhotosLoading = true;
+    if (!silent) {
+      state.photoError = false;
+      state.photoStatus = '正在从云端读取大厅照片…';
+      render();
+    }
+    CM.listHallPhotos().then(function (r) {
+      if (seq !== state.realPhotoReq) return;
+      state.realPhotosLoading = false;
+      if (!r || !r.ok) {
+        state.photoError = true;
+        state.photoStatus = '读取真实大厅照片失败：' + photoErrText(r && r.error);
+      } else {
+        state.realPhotos = r.rows || [];
+        state.realPhotosLoaded = true;
+        if (!silent) {
+          state.photoError = false;
+          state.photoStatus = '已从云端加载 ' + state.realPhotos.length + ' 张大厅照片';
+        }
+      }
+      if (state.active === 'photos') render();
+    }).catch(function (e) {
+      if (seq !== state.realPhotoReq) return;
+      state.realPhotosLoading = false;
+      state.photoError = true;
+      state.photoStatus = '读取真实大厅照片失败：' + photoErrText(e);
+      if (state.active === 'photos') render();
+    });
+  }
+
+  function validateRealPhotoFile(file) {
+    if (!file) return { ok: false, error: '未选择文件' };
+    var ext = extOf(file.name);
+    var mime = String(file.type || '').toLowerCase();
+    var size = Number(file.size || 0);
+    if (LIMITS.photoExts.indexOf(ext) < 0) {
+      return { ok: false, error: '格式不支持：.' + (ext || '未知') + '；仅允许 ' + LIMITS.photoExts.join('/') };
+    }
+    if (mime && LIMITS.photoMimes.indexOf(mime) < 0) return { ok: false, error: 'MIME 不支持：' + mime };
+    if (size <= 0) return { ok: false, error: '文件为空' };
+    if (size > 40 * 1048576) return { ok: false, error: '文件超过 40MB 限制（当前 ' + fmtSize(size) + '）' };
+    return { ok: true, error: null };
+  }
+
+  function uploadRealPhoto(file, slot) {
+    var CM = window.CLOUDMEDIA || {};
+    if (!realPhotoMode() || !CM.preparePhoto || !CM.uploadPhoto) {
+      setStatus('photo', '无权限或云端媒体未启用：仅已通过审核的管理员 / 超级管理员可上传大厅照片', true);
+      render();
+      return;
+    }
+    if (state.realBusy) return;
+    state.realBusy = true;
+    state.photoError = false;
+    state.photoStatus = '正在压缩并上传到云端（槽位 ' + slot + '）…';
+    render();
+    CM.preparePhoto(file).then(function (prep) {
+      return CM.uploadPhoto({ slot: slot, blob: prep.blob, name: file.name || prep.name, w: prep.w, h: prep.h, mime: prep.blob.type });
+    }).then(function (r) {
+      state.realBusy = false;
+      if (!r || !r.ok) {
+        state.photoError = true;
+        state.photoStatus = '上传失败：' + photoErrText(r && r.error);
+        render();
+        return;
+      }
+      state.photoError = false;
+      state.photoStatus = '已上传并写入云端：第 ' + slot + ' 个槽位' + (r.replaced ? '（已替换旧照片）' : '') +
+        (r.storageError ? '；旧文件清理失败：' + photoErrText(r.storageError) : '');
+      refreshHallPhotos();
+      loadRealPhotos(true);
+    }).catch(function (e) {
+      state.realBusy = false;
+      state.photoError = true;
+      state.photoStatus = '上传失败：' + photoErrText(e);
+      render();
+    });
+  }
+
+  function deleteRealPhoto(slot) {
+    var CM = window.CLOUDMEDIA || {};
+    if (!realPhotoMode() || !CM.removePhoto) {
+      setStatus('photo', '无权限或云端媒体未启用：仅已通过审核的管理员 / 超级管理员可删除大厅照片', true);
+      render();
+      return;
+    }
+    if (state.realBusy) return;
+    state.realBusy = true;
+    state.photoError = false;
+    state.photoStatus = '正在删除第 ' + slot + ' 槽位的大厅照片…';
+    render();
+    CM.removePhoto(slot).then(function (r) {
+      state.realBusy = false;
+      state.photoPreview = null;
+      if (!r || !r.ok) {
+        state.photoError = true;
+        state.photoStatus = '删除失败：' + photoErrText(r && r.error);
+        render();
+        return;
+      }
+      state.realPhotos = state.realPhotos.filter(function (x) { return Number(x.slot) !== Number(slot); });
+      state.photoError = !!r.storageError;
+      state.photoStatus = r.storageError
+        ? '数据库记录已删除，但旧 Storage 文件清理失败：' + photoErrText(r.storageError)
+        : '已删除第 ' + slot + ' 槽位照片（数据库 + Storage）';
+      refreshHallPhotos();
+      loadRealPhotos(true);
+    }).catch(function (e) {
+      state.realBusy = false;
+      state.photoError = true;
+      state.photoStatus = '删除失败：' + photoErrText(e);
+      render();
+    });
+  }
+
+  function pickRealPhotoFile(targetSlot) {
+    if (!realPhotoMode()) {
+      setStatus('photo', '无权限：仅已通过审核的管理员 / 超级管理员可管理大厅照片', true);
+      render();
+      return;
+    }
+    if (state.realBusy) { setStatus('photo', '正在处理上一张照片，请稍候…', false); render(); return; }
+    var replacing = targetSlot != null && targetSlot !== '' && Number(targetSlot) >= 1 && Number(targetSlot) <= LIMITS.maxPhotos;
+    if (!replacing && state.realPhotos.length >= LIMITS.maxPhotos) {
+      setStatus('photo', '大厅 20 个槽位已满，请在列表中点击「替换」覆盖指定照片', true);
+      render();
+      return;
+    }
+    if (typeof document.createElement !== 'function') return;
+    var inp = document.createElement('input');
+    inp.type = 'file';
+    inp.accept = LIMITS.photoMimes.join(',');
+    inp.onchange = function () {
+      var file = inp.files && inp.files[0];
+      if (!file) return;
+      var v = validateRealPhotoFile(file);
+      if (!v.ok) { setStatus('photo', '校验失败：' + v.error, true); render(); return; }
+      var slot = replacing ? Number(targetSlot) : null;
+      if (slot == null) {
+        for (var i = 1; i <= LIMITS.maxPhotos; i++) {
+          var used = state.realPhotos.some(function (x) { return Number(x.slot) === i; });
+          if (!used) { slot = i; break; }
+        }
+      }
+      if (slot == null) { setStatus('photo', '大厅 20 个槽位已满，请使用列表中的「替换」', true); render(); return; }
+      uploadRealPhoto(file, slot);
+    };
+    if (inp.click) inp.click();
+  }
+
+  function renderRealPhotos() {
+    var total = state.realPhotos.length;
+    var pages = Math.max(1, Math.ceil(total / state.photoSize));
+    if (state.photoPage > pages) state.photoPage = pages;
+    var list = state.realPhotos.slice((state.photoPage - 1) * state.photoSize, state.photoPage * state.photoSize);
+    var busy = state.realPhotosLoading || state.realBusy;
+    var rows = list.map(function (p) {
+      var thumb = p.publicUrl
+        ? '<img class="xe-thumb" style="padding:0;object-fit:cover;background:#f4e6ee" src="' + esc(p.publicUrl) + '" alt="" />'
+        : '<div class="xe-thumb" style="background:#C2416B">#' + esc(p.slot) + '</div>';
+      return '<div class="xe-row">' + thumb +
+        '<div class="xe-meta"><b>' + esc(p.file_name || ('slot-' + p.slot)) + '</b>' +
+          '<span>槽位 ' + esc(p.slot) + ' · ' + esc(p.mime || '—') + ' · ' + esc((p.width || '—') + '×' + (p.height || '—')) + '</span>' +
+          '<span>上传者 ' + esc(ownerLabel(p.owner_id)) + ' · ' + fmt(p.created_at) + ' · <span class="xe-tag ok">真实云端</span></span></div>' +
+        '<div class="xe-ops">' +
+          '<button type="button" data-xe-act="photo-preview" data-id="' + esc(p.id) + '">预览</button>' +
+          '<button type="button" data-xe-act="photo-replace" data-slot="' + esc(p.slot) + '"' + (busy ? ' disabled' : '') + '>替换</button>' +
+          '<button type="button" class="danger" data-xe-act="photo-delete" data-slot="' + esc(p.slot) + '"' + (busy ? ' disabled' : '') + '>删除</button>' +
+        '</div></div>';
+    }).join('');
+    if (!rows) rows = '<div class="xe-empty">' + (state.realPhotosLoading ? '正在从云端读取大厅照片…' : '大厅暂无照片，点击「上传照片」上传第一张。') + '</div>';
+
+    return '<div class="xe-banner">A5 大厅照片管理 · <b>真实云端</b>（public.photos + photos Storage；管理员 / 超级管理员可上传、替换、删除）</div>' +
+      '<div class="xe-limits">大厅槽位：' + total + ' / ' + LIMITS.maxPhotos +
+        ' · 单张 ≤ 40MB（自动压缩至最长边 1600px）· 格式：' + LIMITS.photoExts.join(' / ') + '</div>' +
+      '<div class="xe-tools">' +
+        '<button type="button" class="xe-btn primary" data-xe-act="photo-upload"' + (busy || total >= LIMITS.maxPhotos ? ' disabled title="' + (total >= LIMITS.maxPhotos ? '20 个槽位已满，请在列表中点击替换' : '处理中') + '"' : '') + '>上传照片（真实云端）</button>' +
+        '<button type="button" class="xe-btn" data-xe-act="photo-refresh"' + (state.realPhotosLoading ? ' disabled' : '') + '>刷新列表</button>' +
+      '</div>' +
+      '<div class="xe-status ' + (state.photoError ? 'err' : '') + '" id="xe-photo-status">' +
+        esc(state.photoStatus || '仅已通过审核的管理员 / 超级管理员可操作；所有变更写入 Supabase 并受 RLS 校验。') + '</div>' +
+      '<div class="xe-list">' + rows + '</div>' +
+      '<div class="xe-pager">' +
+        '<button type="button" data-xe-act="photo-prev"' + (state.photoPage <= 1 ? ' disabled' : '') + '>上一页</button>' +
+        '<span>第 ' + state.photoPage + ' / ' + pages + ' 页 · 共 ' + total + ' 条</span>' +
+        '<button type="button" data-xe-act="photo-next"' + (state.photoPage >= pages ? ' disabled' : '') + '>下一页</button>' +
+      '</div>' + renderPreview() + renderConfirm();
+  }
+
   /* ---------------- 面板渲染：A5 照片管理 ---------------- */
   function renderPhotos() {
+    if (realPhotoMode()) return renderRealPhotos();
+    if (cloudMode()) {
+      var v = viewerInfo();
+      if (!v.ok) {
+        return '<div class="xe-banner">A5 大厅照片管理 · <b>云端权限提示</b></div>' +
+          '<div class="xe-status err" id="xe-photo-status">无权限：仅已通过审核的管理员 / 超级管理员可上传与管理大厅照片。当前账号：' +
+          esc((v.role || 'user') + ' / ' + (v.status || 'guest')) + '。</div>' + renderConfirm();
+      }
+      return '<div class="xe-banner">A5 大厅照片管理 · <b>云端媒体尚未启用</b></div>' +
+        '<div class="xe-status err" id="xe-photo-status">云端媒体未就绪：请刷新页面或重新登录后再试（CLOUDMEDIA 未启用，未展示 MOCK 假数据）。</div>' + renderConfirm();
+    }
     var total = MOCK_PHOTOS.length;
     var pages = Math.max(1, Math.ceil(total / state.photoSize));
     if (state.photoPage > pages) state.photoPage = pages;
@@ -9890,6 +10407,19 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
 
   function renderPreview() {
     if (state.photoPreview == null) return '';
+    if (realPhotoMode()) {
+      var rp = state.realPhotos.filter(function (x) { return String(x.id) === String(state.photoPreview); })[0];
+      if (!rp) return '';
+      return '<div class="xe-modal"><div class="xe-modal-box">' +
+        '<b>大厅照片预览 · 槽位 #' + esc(rp.slot) + '（真实云端）</b>' +
+        '<img class="xe-preview-img" alt="云端照片预览" src="' + esc(rp.publicUrl || '') + '" />' +
+        '<div class="xe-kv"><span>文件</span><span>' + esc(rp.file_name || '—') + '</span></div>' +
+        '<div class="xe-kv"><span>尺寸 / 类型</span><span>' + esc(rp.width || '—') + '×' + esc(rp.height || '—') + ' · ' + esc(rp.mime || '—') + '</span></div>' +
+        '<div class="xe-kv"><span>上传者</span><span>' + esc(ownerLabel(rp.owner_id)) + '</span></div>' +
+        '<div class="xe-kv"><span>上传时间</span><span>' + fmt(rp.created_at) + '</span></div>' +
+        '<div class="xe-modal-acts"><button type="button" data-xe-act="preview-close">关闭预览</button></div>' +
+        '</div></div>';
+    }
     var p = MOCK_PHOTOS.filter(function (x) { return x.slot === state.photoPreview; })[0];
     if (!p) return '';
     return '<div class="xe-modal"><div class="xe-modal-box">' +
@@ -10043,6 +10573,16 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
   function renderConfirm() {
     var c = state.confirm;
     if (!c) return '';
+    if (c.kind === 'photo-real') {
+      return '<div class="xe-modal"><div class="xe-modal-box">' +
+        '<b>确认删除大厅照片（真实云端）</b>' +
+        '<p>确定删除「' + esc(c.label || '') + '」吗？</p>' +
+        '<p>将同时删除 Supabase 的 <b>public.photos</b> 记录与 Storage 文件，删除后所有访客都无法再看到该照片，且不可恢复。</p>' +
+        '<div class="xe-modal-acts">' +
+        '<button type="button" data-xe-act="confirm-cancel">取消</button>' +
+        '<button type="button" class="danger" data-xe-act="confirm-ok">确认删除（真实云端）</button>' +
+        '</div></div></div>';
+    }
     if (c.kind === 'switch') {
       return '<div class="xe-modal"><div class="xe-modal-box">' +
         '<b>确认切换当前播放歌曲（MOCK）</b>' +
@@ -10083,8 +10623,14 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
   function render() {
     var view = $('xe-view');
     if (!view) return;
+    var realNow = state.active === 'photos' && realPhotoMode();
     var title = $('xe-title');
-    if (title) title.textContent = TITLES[state.active] || '扩展管理';
+    if (title) title.textContent = realNow ? '照片管理（A5 · 真实云端）' : (TITLES[state.active] || '扩展管理');
+    var badge = $('xe-badge');
+    if (badge) {
+      badge.textContent = realNow ? '真实云端 · Supabase 已连接' : 'MOCK 数据 · 真实写入已关闭';
+      if (badge.classList) badge.classList.toggle('live', realNow);
+    }
     var content = $('xe-content');
     if (!content) return;
     if (state.active === 'photos') content.innerHTML = renderPhotos();
@@ -10144,18 +10690,50 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
   function handleAction(act, el) {
     var slot = el && el.getAttribute ? el.getAttribute('data-slot') : null;
     var id = el && el.getAttribute ? el.getAttribute('data-id') : null;
-    if (act === 'photo-refresh') { setStatus('photo', 'MOCK 照片列表已刷新（未请求云端）'); render(); }
+    if (act === 'photo-refresh') {
+      ensureCloudMedia();
+      if (realPhotoMode()) { state.realPhotosLoaded = false; loadRealPhotos(false); return; }
+      if (cloudMode()) {
+        setStatus('photo', viewerInfo().ok ? '云端媒体尚未就绪，请刷新页面或重新登录' : '无权限：仅已通过审核的管理员 / 超级管理员可管理大厅照片', true);
+        render();
+        return;
+      }
+      setStatus('photo', 'MOCK 照片列表已刷新（未请求云端）'); render();
+    }
     else if (act === 'photo-prev') { state.photoPage = Math.max(1, state.photoPage - 1); render(); }
     else if (act === 'photo-next') { state.photoPage += 1; render(); }
-    else if (act === 'photo-preview') { state.photoPreview = Number(slot); render(); }
+    else if (act === 'photo-preview') {
+      state.photoPreview = (realPhotoMode() && id != null) ? id : Number(slot);
+      render();
+    }
     else if (act === 'preview-close') { state.photoPreview = null; render(); }
+    else if (act === 'photo-replace') {
+      if (realPhotoMode()) { pickRealPhotoFile(Number(slot)); return; }
+      if (cloudMode()) { setStatus('photo', '无权限：仅已通过审核的管理员 / 超级管理员可替换大厅照片', true); render(); }
+      return;
+    }
     else if (act === 'photo-delete') {
+      if (realPhotoMode()) {
+        var rp = state.realPhotos.filter(function (x) { return Number(x.slot) === Number(slot); })[0];
+        if (!rp) return;
+        state.confirm = { kind: 'photo-real', key: Number(slot), label: '照片 ' + (rp.file_name || ('slot-' + rp.slot)) + '（槽位 ' + slot + '）' };
+        render();
+        return;
+      }
+      if (cloudMode()) { setStatus('photo', '无权限：仅已通过审核的管理员 / 超级管理员可删除大厅照片', true); render(); return; }
       var p = MOCK_PHOTOS.filter(function (x) { return x.slot === Number(slot); })[0];
       if (!p) return;
       state.confirm = { kind: 'photo', key: Number(slot), label: '照片 ' + p.file_name + '（槽位 ' + slot + '）' };
       render();
     }
     else if (act === 'photo-upload') {
+      ensureCloudMedia();
+      if (realPhotoMode()) { pickRealPhotoFile(null); return; }
+      if (cloudMode()) {
+        setStatus('photo', viewerInfo().ok ? '云端媒体尚未就绪，请刷新页面或重新登录' : '无权限：仅已通过审核的管理员 / 超级管理员可上传大厅照片', true);
+        render();
+        return;
+      }
       setStatus('photo', '上传入口（MOCK）：仅做本地大小/格式/数量校验，真实上传保持关闭。', false);
       render();
       /* 浏览器环境下弹出文件选择，仅校验不读取、不上传内容 */
@@ -10234,6 +10812,12 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
     else if (act === 'confirm-cancel') { state.confirm = null; render(); }
     else if (act === 'confirm-ok') {
       var c = state.confirm;
+      if (c && c.kind === 'photo-real') {
+        var dslot = Number(c.key);
+        state.confirm = null;
+        deleteRealPhoto(dslot);
+        return;
+      }
       if (c && c.kind === 'photo') {
         for (var i = 0; i < MOCK_PHOTOS.length; i++) {
           if (MOCK_PHOTOS[i].slot === c.key) { MOCK_PHOTOS.splice(i, 1); break; }
@@ -10302,6 +10886,7 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
       '.xe-head{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:14px 18px;border-bottom:1px solid rgba(194,65,107,.12)}',
       '.xe-head b{font-size:15px;color:#a33060}',
       '.xe-head .xe-badge{font-size:10px;background:rgba(220,160,40,.16);color:#a87800;padding:2px 8px;border-radius:20px;margin-left:8px}',
+      '.xe-head .xe-badge.live{background:rgba(60,150,100,.16);color:#2f8a5b}',
       '.xe-head .xe-hacts{display:flex;gap:8px}',
       '.xe-head button{border:1px solid rgba(194,65,107,.25);background:#fff;color:#a33060;border-radius:9px;padding:5px 10px;cursor:pointer;font-size:12px}',
       '.xe-content{flex:1;overflow:auto;padding:14px 18px 20px}',
@@ -10395,6 +10980,14 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
         if (n.classList) n.classList.remove('on');
       });
     }
+    if (key === 'photos' && cloudMode() && viewerInfo().ok) {
+      ensureCloudMedia();
+      if (realPhotoMode()) {
+        if (!state.realPhotosLoaded) loadRealPhotos(false);
+        else render();
+        return;
+      }
+    }
     render();
   }
 
@@ -10436,7 +11029,7 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
     view.className = 'xe-view';
     view.style.display = 'none';
     view.innerHTML = '<div class="xe-head">' +
-      '<div><b id="xe-title">扩展管理</b><span class="xe-badge">MOCK 数据 · 真实写入已关闭</span></div>' +
+      '<div><b id="xe-title">扩展管理</b><span id="xe-badge" class="xe-badge">MOCK 数据 · 真实写入已关闭</span></div>' +
       '<div class="xe-hacts"><button type="button" data-xe-act="back-users">用户审核</button>' +
       '<button type="button" data-xe-act="close-admin" aria-label="关闭">✕</button></div>' +
       '</div><div class="xe-content" id="xe-content"></div>';
