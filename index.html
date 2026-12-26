@@ -7437,10 +7437,11 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
  *     不引入框架、不新增项目、不修改 shell.html / app.css 任何一行。
  *   - 视觉规范沿用 auth.js 的雪白玻璃风（#C2416B / #a33060 / #5b3b4c），
  *     类名统一 xb- 前缀，与 xa- / v176- 前缀互不冲突。
- *   - ★ P4-A 只做前端与 Mock：数据层 AD.data 为内存 Mock 适配器，
- *     所有"审核/角色"操作只改内存并明确标注 MOCK，绝不写数据库、绝不调用真实 RPC。
- *   - 与既有前端衔接：auth.js 的「管理后台（P4）」按钮调用 XMASADMIN.open()。
- *   - 权限最终由数据库 RLS / P4-B 受控函数保障；本模块判定仅用于 UI 呈现与引导。
+ *   - 默认仍为 P4-A 内存 Mock（无云环境 / 本地文件 / 单元测试）；
+ *     当 SUPACLOUD.mode==='cloud' 且当前登录账号为已通过审核的管理员时，
+ *     load() 会显式激活 admin-rpc.js 的真实 profiles 查询与受控 RPC，
+ *     读取真实用户列表并通过 admin_set_user_status / admin_set_user_role 写入数据库。
+ *     真实权限最终由数据库 RLS / 受控函数保障；本模块判定仅用于 UI 呈现与引导。
  * ========================================================================== */
 (function () {
   'use strict';
@@ -7498,6 +7499,7 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
     '.xb-nav .xb-cnt{float:right;font-size:11px;opacity:.8}',
     '.xb-side-foot{margin-top:auto;padding-top:12px;border-top:1px solid rgba(194,65,107,.12);font-size:11px;color:#9a8090}',
     '.xb-mock{display:inline-block;margin-top:6px;padding:2px 8px;border-radius:20px;background:rgba(220,160,40,.16);color:#a87800;font-size:10px}',
+    '.xb-mock.live{background:rgba(60,150,100,.14);color:#2f8a5b}',
     '.xb-main{flex:1;min-width:0;display:flex;flex-direction:column;overflow:hidden}',
     '.xb-top{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:14px 18px;border-bottom:1px solid rgba(194,65,107,.12)}',
     '.xb-top b{font-size:15px;color:#a33060}',
@@ -7696,6 +7698,52 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
   function isAdmin() { return !!(SB && SB.isAdmin && SB.isAdmin()); }
   function isSuper() { return !!(SB && SB.isSuperAdmin && SB.isSuperAdmin()); }
   function selfId() { return (SB && SB.user && SB.user.id) || ''; }
+  function cloudMode() { return !!(SB && SB.mode === 'cloud'); }
+  function realMode() { return cloudMode() && AD.mode === 'cloud' && Data.mode === 'cloud'; }
+
+  /* 云端模式下：显式激活真实 profiles / 受控 RPC 通道。
+   * 仅在当前浏览器会话已登录且为已通过审核的管理员时执行；真实权限仍由数据库校验。 */
+  function ensureReal() {
+    if (!cloudMode()) return { ok: true, mock: true };
+    if (!isAdmin()) return { ok: false, error: new Error('当前账号不是已通过审核的管理员，无法访问真实审核数据') };
+    var R = window.ADMINRPC, p4b = AD.p4b;
+    if (realMode() && R && R.activated === true) return { ok: true };
+    if (!R || typeof R.activate !== 'function' || !p4b ||
+        typeof p4b._deploy !== 'function' || typeof p4b.arm !== 'function') {
+      return { ok: false, error: new Error('真实审核模块未加载，无法读取云端数据') };
+    }
+    p4b._deploy(true);
+    p4b.arm(true);
+    var res = R.activate({ approved: true });
+    if (!res || !res.ok) {
+      return { ok: false, error: (res && res.error) || new Error('真实审核接口未就绪') };
+    }
+    if (!realMode()) return { ok: false, error: new Error('真实审核数据层未切换成功') };
+    return { ok: true };
+  }
+
+  function syncModeBadge() {
+    var el = $('xb-mode');
+    if (!el) return;
+    if (realMode()) {
+      el.textContent = '真实云端 · Supabase 已连接';
+      el.className = 'xb-mock live';
+    } else if (cloudMode()) {
+      el.textContent = '云端模式 · 等待连接审核数据';
+      el.className = 'xb-mock';
+    } else {
+      el.textContent = 'MOCK 数据 · 未写入数据库';
+      el.className = 'xb-mock';
+    }
+  }
+
+  function friendlyError(e) {
+    var m = (e && (e.message || e.msg)) || '未知错误';
+    if (/PGRST202|Could not find the function|schema cache|RPC_NOT_DEPLOYED/i.test(m)) {
+      return '云端审核接口尚未就绪：管理员审核函数未部署。请联系超级管理员在 Supabase SQL Editor 执行审核函数 SQL 后重试。';
+    }
+    return m;
+  }
 
   /* ---------------- DOM ---------------- */
   function build() {
@@ -7717,7 +7765,7 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
           '<div class="xb-side-sec">账号</div>',
           '<button class="xb-nav" id="xb-back" type="button">返回圣诞树</button>',
           '<div class="xb-side-foot">当前身份：<span id="xb-me">—</span><br/>',
-            '<span class="xb-mock">MOCK 数据 · 未写入数据库</span></div>',
+            '<span class="xb-mock" id="xb-mode">MOCK 数据 · 未写入数据库</span></div>',
         '</div>',
         '<div class="xb-main">',
           '<div class="xb-top"><div><b>用户审核</b><span class="xb-sub" id="xb-sub">—</span></div>',
@@ -7729,6 +7777,7 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
             '<button class="xb-chip" data-f="approved" type="button">已通过</button>',
             '<button class="xb-chip" data-f="rejected" type="button">未通过</button>',
             '<button class="xb-chip" data-f="suspended" type="button">已封禁</button>',
+            '<button class="xb-chip" id="xb-refresh" type="button">刷新</button>',
           '</div>',
           '<div class="xb-body">',
             '<div class="xb-listpane" id="xb-list"></div>',
@@ -7745,6 +7794,7 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
 
     $('xb-close').onclick = close;
     $('xb-back').onclick = close;
+    if ($('xb-refresh')) $('xb-refresh').onclick = function () { page = 1; load(); };
     $('xb-kw').oninput = function () { keyword = this.value.trim(); page = 1; selected = null; load(); };
     Array.prototype.forEach.call(shell.querySelectorAll('[data-f]'), function (n) {
       n.onclick = function () { setFilter(n.getAttribute('data-f')); };
@@ -7783,14 +7833,24 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
   function load() {
     if (!shell) return;
     if (!isAdmin()) {
-      listHost.innerHTML = stateHtml('🔒', '无访问权限', '当前账号不是已通过审核的管理员，无法查看用户列表。');
+      listHost.innerHTML = stateHtml('🔒', '无访问权限', cloudMode()
+        ? '当前账号不是已通过审核的管理员，无法查看用户列表。请确认 profiles 表中 role 为 admin / super_admin 且 status 为 approved。'
+        : '当前账号不是已通过审核的管理员，无法查看用户列表。');
       detailHost.innerHTML = '';
       $('xb-sub').textContent = '权限不足';
+      syncModeBadge();
+      return;
+    }
+    var ready = ensureReal();
+    syncModeBadge();
+    if (!ready.ok) {
+      lastError = ready.error;
+      renderError(ready.error);
       return;
     }
     loading = true; lastError = null;
     renderListLoading();
-    Data.listUsers({ status: filter, keyword: keyword, page: page, size: 6 }).then(function (r) {
+    Data.listUsers({ status: filter, keyword: keyword, page: page, size: 6, fresh: true }).then(function (r) {
       loading = false;
       if (!r.ok) { lastError = r.error; renderError(r.error); return; }
       renderList(r);
@@ -7805,14 +7865,17 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
   }
 
   function renderError(e) {
-    var m = (e && (e.message || e.msg)) || '未知错误';
+    var m = friendlyError(e);
     listHost.innerHTML = '<div class="xb-err">✕ ' + esc(m) +
       '<button class="xb-retry" id="xb-retry" type="button">重试</button></div>' +
-      stateHtml('⚠️', '加载失败', '未能读取用户数据，请检查云端连接后重试。');
+      stateHtml('⚠️', '加载失败', cloudMode()
+        ? '未能读取云端审核数据，请检查管理员账号状态、数据库审核函数或刷新后重试。'
+        : '未能读取用户数据，请检查云端连接后重试。');
     $('xb-sub').textContent = '加载失败';
     detailHost.innerHTML = '';
     if ($('xb-retry')) $('xb-retry').onclick = load;
     toast('加载失败：' + m, true);
+    syncModeBadge();
   }
 
   function renderList(r) {
@@ -7866,14 +7929,20 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
   /* ---------------- 详情渲染 ---------------- */
   function renderDetail() {
     if (!selected) { detailHost.innerHTML = ''; return; }
+    var targetId = selected;
     detailHost.innerHTML = stateHtml('⏳', '加载用户详情', '请稍候…', '<div><span class="xb-spin"></span></div>');
-    Data.getUser(selected).then(function (r) {
+    Data.getUser(targetId).then(function (r) {
+      if (selected !== targetId) return;
       if (!r.ok) {
-        detailHost.innerHTML = '<div class="xb-err">✕ ' + esc(r.error && r.error.message) + '</div>' +
+        detailHost.innerHTML = '<div class="xb-err">✕ ' + esc(friendlyError(r.error)) + '</div>' +
           stateHtml('⚠️', '详情加载失败', '请重新选择用户。');
         return;
       }
       var u = r.user;
+      if (!u) {
+        detailHost.innerHTML = stateHtml('⚠️', '用户不存在', '该用户记录可能已被删除，请刷新列表。');
+        return;
+      }
       var s = STATUS[u.status] || STATUS.pending, ro = ROLE[u.role] || ROLE.user;
       var isSelf = u.id === selfId();
       var canRole = isSuper() && !isSelf;
@@ -7891,7 +7960,7 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
       abilities(u).forEach(function (a) {
         h += '<div class="xb-abil"><span>' + esc(a.k) + '</span><span class="' + (a.v ? 'y' : 'n') + '">' + (a.v ? '✓ 允许' : '✕ 不可用') + '</span></div>';
       });
-      if (u.last_reason) h += '<div class="xb-sec">最近操作备注（Mock）</div><div class="xb-note">' + esc(u.last_reason) + '</div>';
+      if (u.last_reason) h += '<div class="xb-sec">最近操作备注' + (realMode() ? '' : '（Mock）') + '</div><div class="xb-note">' + esc(u.last_reason) + '</div>';
       h += '<div class="xb-sec">审核操作</div><div class="xb-acts">' +
         '<button class="primary" data-act="approved" type="button"' + (isSelf ? ' disabled' : '') + '>通过审核</button>' +
         '<button data-act="rejected" type="button"' + (isSelf ? ' disabled' : '') + '>拒绝</button>' +
@@ -7908,9 +7977,9 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
         });
         h += '</div>';
       }
-      h += '<div class="xb-sec">安全边界</div><div class="xb-note">' +
-        '所有操作当前均为 <b>MOCK</b>，仅修改内存数据，不会写入数据库。真实审核与角色变更需等待 P4-B 的 ' +
-        '<code>admin_set_user_status</code> / <code>admin_set_user_role</code> 受控函数（SECURITY DEFINER、固定 search_path、管理员身份校验、审计日志）。</div>';
+      h += '<div class="xb-sec">安全边界</div><div class="xb-note">' + (realMode()
+        ? '当前为 <b>真实云端模式</b>：状态 / 角色变更通过 Supabase 受控函数 <code>admin_set_user_status</code> / <code>admin_set_user_role</code> 写入数据库并记录审计日志；权限由数据库 RLS / RPC 强制校验。'
+        : '所有操作当前均为 <b>MOCK</b>，仅修改内存数据，不会写入数据库。真实审核与角色变更需等待 P4-B 的 <code>admin_set_user_status</code> / <code>admin_set_user_role</code> 受控函数（SECURITY DEFINER、固定 search_path、管理员身份校验、审计日志）。') + '</div>';
       if (window.innerWidth <= 820) h += '<div class="xb-acts"><button id="xb-dclose" type="button">返回列表</button></div>';
       detailHost.innerHTML = h;
 
@@ -7946,7 +8015,8 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
     $('xb-dialog').innerHTML =
       '<b>' + esc(cfg.title) + '</b>' +
       '<p>' + esc(cfg.body) + '</p>' +
-      '<div class="xb-warn">⚠ ' + esc(cfg.impact) + '<br/>当前为 MOCK 操作，不会写入数据库。</div>' +
+      '<div class="xb-warn">⚠ ' + esc(cfg.impact) + '<br/>' +
+        (realMode() ? '当前为真实数据库操作，将写入 Supabase 并记录审计日志。' : '当前为 MOCK 操作，不会写入数据库。') + '</div>' +
       '<label for="xb-reason">操作备注（可选，将记入审计日志）</label>' +
       '<textarea id="xb-reason" rows="3" placeholder="填写原因，便于后续追溯…"></textarea>' +
       '<div class="xb-dacts"><button id="xb-cancel" type="button">取消</button>' +
@@ -7980,20 +8050,29 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
     if (!pending || busy) return;
     var cfg = pending;
     var reason = ($('xb-reason') && $('xb-reason').value || '').trim();
-    busy = true;
     var btn = $('xb-confirm');
+    if (cloudMode()) {
+      var ready = ensureReal();
+      if (!ready.ok) {
+        toast('操作失败：' + friendlyError(ready.error), true);
+        syncModeBadge();
+        return;
+      }
+    }
+    busy = true;
     if (btn) { btn.disabled = true; btn.textContent = '处理中…'; }
     var p = cfg.type === 'status'
       ? Data.setStatus(cfg.id, cfg.value, reason)
       : Data.setRole(cfg.id, cfg.value, reason);
     p.then(function (r) {
       busy = false; closeDialog();
-      if (!r.ok) { toast('操作失败：' + ((r.error && r.error.message) || '未知错误'), true); return; }
-      toast('已' + (cfg.type === 'status' ? '更新状态' : '更新角色') + '（MOCK，未写入数据库）');
+      if (!r.ok) { toast('操作失败：' + friendlyError(r.error || '未知错误'), true); return; }
+      var real = realMode() && !r.mock;
+      toast('已' + (cfg.type === 'status' ? '更新状态' : '更新角色') + (real ? '（已写入数据库）' : '（MOCK，未写入数据库）'));
       load();
     }).catch(function (e) {
       busy = false; closeDialog();
-      toast('操作失败：' + ((e && e.message) || '未知错误'), true);
+      toast('操作失败：' + friendlyError(e), true);
     });
   }
 
@@ -8005,6 +8084,7 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
       ? ((SB.displayName && SB.displayName()) || '管理员') + ' · ' + (isSuper() ? '超级管理员' : '管理员')
       : '非管理员';
     shell.classList.add('show');
+    syncModeBadge();
     load();
     return AD;
   };
@@ -8319,6 +8399,7 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
       seqOp += 1;
       return 'op-' + seqOp + '-' + Date.now() + '-' + Math.random().toString(36).slice(2, 7);
     }
+    var tmode = transport.mode === 'mock' ? 'mock' : 'cloud';
     function mutate(action, id, value, reason, opId) {
       var actor = getIdentity();
       var logAction = action === 'set_status' ? 'admin_set_user_status' : 'admin_set_user_role';
@@ -8339,7 +8420,7 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
       }
 
       if (seen[_opId]) {
-        B.audit.append('duplicate_op', actor.id, id, { op_id: _opId, action: action }, 'mock');
+        B.audit.append('duplicate_op', actor.id, id, { op_id: _opId, action: action }, tmode);
         return Promise.resolve({ ok: false, error: makeErr('DUPLICATE_OP', '重复的操作编号，已忽略'), code: 'DUPLICATE_OP', op_id: _opId });
       }
       seen[_opId] = true;
@@ -8357,7 +8438,7 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
             if (!verdict.ok) {
               B.audit.append('denied_' + shortAction, actor.id, id, {
                 code: verdict.code, requested: value, op_id: _opId, actor_role: actor.role
-              }, 'mock');
+              }, tmode);
               return { ok: false, error: makeErr(verdict.code, verdict.reason), code: verdict.code, op_id: _opId };
             }
             var snap = {
@@ -8375,7 +8456,7 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
                 if (!res || !res.ok) {
                   B.audit.append('failed_' + shortAction, actor.id, id, {
                     op_id: _opId, error: String((res && res.error && res.error.message) || 'transport error')
-                  }, 'mock');
+                  }, tmode);
                   return {
                     ok: false, error: (res && res.error) || makeErr('TRANSPORT_ERROR'),
                     /* [F-C5] 透传 transport 的具体拒绝码（如 STALE_STATE），
@@ -8388,9 +8469,9 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
                   from: { role: snap.role, status: snap.status },
                   to: { role: action === 'set_role' ? value : snap.role,
                         status: action === 'set_status' ? value : snap.status }
-                }, 'mock');
+                }, tmode);
                 return {
-                  ok: true, error: null, user: res.user, mock: true,
+                  ok: true, error: null, user: res.user, mock: tmode === 'mock', mode: tmode,
                   op_id: _opId, audit_seq: B.audit.entries.length
                 };
               });
@@ -8398,7 +8479,7 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
       }).catch(function (e) {
         B.audit.append('failed_' + shortAction, actor.id, id, {
           op_id: _opId, error: String((e && e.message) || e)
-        }, 'mock');
+        }, tmode);
         return { ok: false, error: e, code: (e && e.code) || 'INTERNAL', op_id: _opId };
       });
     }
@@ -8434,6 +8515,7 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
     d.listUsers = g.listUsers; d.getUser = g.getUser;
     d.setStatus = g.setStatus; d.setRole = g.setRole;
     d.__p4b = B.version;
+    d.mode = g.mode || 'mock';
     AD.mode = 'mock';
     B.installed = true; B.transportMode = 'mock';
     return true;
@@ -8443,6 +8525,7 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
     if (!d || !B._legacy) return false;
     d.listUsers = B._legacy.listUsers; d.getUser = B._legacy.getUser;
     d.setStatus = B._legacy.setStatus; d.setRole = B._legacy.setRole;
+    d.mode = 'mock';
     delete d.__p4b;
     B.installed = false; B.transportMode = 'mock';
     return true;
@@ -8487,6 +8570,7 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
     d.listUsers = g.listUsers; d.getUser = g.getUser;
     d.setStatus = g.setStatus; d.setRole = g.setRole;
     d.__p4b = B.version;
+    d.mode = g.mode || 'cloud';
     AD.mode = 'cloud'; B.transportMode = 'cloud';
     return { ok: true, mode: 'cloud' };
   };
@@ -8703,9 +8787,11 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
   'use strict';
 
   var R = window.ADMINRPC = window.ADMINRPC || {};
-  R.version = 'P4-B/B-6';
+  R.version = 'P4-B/B-6 + P11';
   R.activated = false;
   R.lastError = null;
+  R._cache = { rows: [], at: 0 };
+  R._cacheTtlMs = 5000;
 
   function SB() { return window.SUPACLOUD || {}; }
   function client() { return SB().client || null; }
@@ -8721,37 +8807,87 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
     return !!(SB().mode === 'cloud' && client() && st.deployed === true && st.armed === true);
   };
 
+  var PROFILE_COLS = 'id,email,display_name,role,status,created_at,reviewed_by,reviewed_at';
+
+  function cacheSet(rows) {
+    R._cache = { rows: (rows || []).slice(), at: Date.now() };
+  }
+  function cacheUpdate(user) {
+    if (!user || !user.id) return;
+    var rows = (R._cache && R._cache.rows) ? R._cache.rows.slice() : [];
+    var found = false;
+    for (var i = 0; i < rows.length; i++) {
+      if (String(rows[i].id) === String(user.id)) { rows[i] = user; found = true; break; }
+    }
+    if (!found) rows.unshift(user);
+    cacheSet(rows);
+  }
+  function cacheFresh() {
+    return !!(R._cache && R._cache.at && (Date.now() - R._cache.at) < R._cacheTtlMs);
+  }
+  function cloneRow(u) { return JSON.parse(JSON.stringify(u)); }
+
+  /* 与 admin.js mock 数据层相同的筛选 / 搜索 / 分页语义。
+   * 管理员已通过 RLS profiles_select 读取全部资料；客户端仅做展示分页，不构成权限边界。 */
+  function paginate(rows, opts) {
+    opts = opts || {};
+    var list = (rows || []).slice();
+    if (opts.status && opts.status !== 'all') list = list.filter(function (u) { return u.status === opts.status; });
+    if (opts.role && opts.role !== 'all') list = list.filter(function (u) { return u.role === opts.role; });
+    if (opts.keyword) {
+      var k = String(opts.keyword).toLowerCase();
+      list = list.filter(function (u) {
+        return String(u.email || '').toLowerCase().indexOf(k) >= 0 ||
+          String(u.display_name || '').toLowerCase().indexOf(k) >= 0 ||
+          String(u.id || '').toLowerCase().indexOf(k) >= 0;
+      });
+    }
+    list.sort(function (a, b) { return String(b.created_at || '').localeCompare(String(a.created_at || '')); });
+    var total = list.length;
+    var page = Math.max(1, parseInt(opts.page, 10) || 1);
+    var size = Math.max(1, parseInt(opts.size, 10) || 6);
+    return { ok: true, error: null, rows: list.slice((page - 1) * size, page * size), total: total, page: page, size: size };
+  }
+
   /* 构造 transport：方法签名与 admin-data.js createData 内部调用一致 */
   function makeTransport() {
     var c = client();
-    var t = {};
+    var t = { mode: 'cloud' };
 
     t.rows = function () {
       /* 返回当前用户列表快照（用于超管计数/权限判定）。
-       * 数据源为 profiles 表；管理员可见性由 RLS profiles_select_admin 决定。 */
+       * 数据源为 profiles 表；管理员可见性由 RLS profiles_select 决定。 */
       return (R._cache && R._cache.rows) ? R._cache.rows.slice() : [];
     };
 
     t.listUsers = function (opts) {
+      opts = opts || {};
+      if (!opts.fresh && cacheFresh()) return Promise.resolve(paginate(R._cache.rows, opts));
       return c.from('profiles')
-        .select('id,email,display_name,role,status,created_at,reviewed_by,reviewed_at')
+        .select(PROFILE_COLS)
         .order('created_at', { ascending: false })
         .then(function (r) {
-          if (r && r.error) return { ok: false, error: r.error };
+          if (r && r.error) return { ok: false, error: r.error, rows: [], total: 0 };
           var rows = (r && r.data) || [];
-          R._cache = { rows: rows };
-          return { ok: true, rows: rows, total: rows.length };
-        }).catch(function (e) { return { ok: false, error: e }; });
+          cacheSet(rows);
+          return paginate(rows, opts);
+        }).catch(function (e) { return { ok: false, error: e, rows: [], total: 0 }; });
     };
 
     t.getUser = function (id) {
+      if (cacheFresh()) {
+        var hit = (R._cache.rows || []).filter(function (x) { return String(x.id) === String(id); })[0];
+        if (hit) return Promise.resolve({ ok: true, error: null, user: cloneRow(hit) });
+      }
       return c.from('profiles')
-        .select('id,email,display_name,role,status,created_at,reviewed_by,reviewed_at')
+        .select(PROFILE_COLS)
         .eq('id', id).maybeSingle()
         .then(function (r) {
-          if (r && r.error) return { ok: false, error: r.error };
-          return { ok: true, user: (r && r.data) || null };
-        }).catch(function (e) { return { ok: false, error: e }; });
+          if (r && r.error) return { ok: false, error: r.error, user: null };
+          var user = (r && r.data) || null;
+          if (user) cacheUpdate(user);
+          return { ok: true, user: user };
+        }).catch(function (e) { return { ok: false, error: e, user: null }; });
     };
 
     /* cmd: {id, value, reason, actor, op_id, expected:{status,role,reviewed_at}} */
@@ -8786,6 +8922,9 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
   function rpcResult(r, action, cmd) {
     if (r && r.error) {
       var msg = r.error.message || r.error.msg || String(r.error);
+      if (/PGRST202|Could not find the function|schema cache/i.test(msg)) {
+        return { ok: false, error: err('RPC_NOT_DEPLOYED', '云端审核函数尚未部署：请管理员在 Supabase SQL Editor 执行审核函数 SQL 后重试'), code: 'RPC_NOT_DEPLOYED' };
+      }
       var code = /STALE_STATE/i.test(msg) ? 'STALE_STATE'
         : /LAST_SUPER_ADMIN/i.test(msg) ? 'LAST_SUPER_ADMIN'
         : /SUPER_REQUIRED/i.test(msg) ? 'SUPER_REQUIRED'
@@ -8799,13 +8938,15 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
     /* PostgREST 对 returns jsonb 的函数可能包一层数组 */
     if (Array.isArray(d)) d = d[0];
     if (d && d.ok === false) return { ok: false, error: err(d.code || 'RPC_DENIED', d.message), code: d.code };
-    /* 成功后回读目标行，供上层审计 from/to 与 UI 刷新 */
-    return client().from('profiles').select('*').eq('id', cmd.id).maybeSingle().then(function (u) {
-      return { ok: true, user: (u && u.data) || null, rpc: d || null };
-    });
+    /* 成功后回读目标行，供上层审计 from/to 与 UI 刷新；读失败不影响已成功的写操作 */
+    return client().from('profiles').select(PROFILE_COLS).eq('id', cmd.id).maybeSingle().then(function (u) {
+      var user = (u && !u.error && u.data) || null;
+      if (user) cacheUpdate(user);
+      return { ok: true, user: user, rpc: d || null };
+    }).catch(function () { return { ok: true, user: null, rpc: d || null }; });
   }
 
-  /* 显式激活：默认禁止；必须由部署流程在人工批准后调用 */
+  /* 显式激活：由部署流程 / 云端管理员会话在真实 SQL 已部署后调用 */
   R.activate = function (opts) {
     opts = opts || {};
     if (opts.approved !== true) return { ok: false, code: 'NEEDS_APPROVAL', error: err('NEEDS_APPROVAL') };
@@ -8816,7 +8957,10 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
     var transport = makeTransport();
     var res = p4b.connect(transport, { approved: true });
     if (!res || !res.ok) return res || { ok: false, code: 'CONNECT_FAILED' };
+    R._cache = { rows: [], at: 0 };
     R.activated = true;
+    R.lastError = null;
+    if (opts.approved === true) R._approved = true;
     return { ok: true, mode: 'cloud', version: R.version };
   };
 
@@ -8824,8 +8968,11 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
     var p4b = AD().p4b || {};
     if (p4b.disarm) p4b.disarm();
     R.activated = false;
+    R._cache = { rows: [], at: 0 };
     return { ok: true };
   };
+
+  R.invalidate = function () { R._cache = { rows: [], at: 0 }; return true; };
 
   R.diag = function () {
     var p4b = AD().p4b || {};
@@ -8833,6 +8980,7 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
       version: R.version, activated: R.activated, canActivate: R.canActivate(),
       mode: AD().mode, deployState: (p4b.deployState && p4b.deployState()) || null,
       hasRpc: !!(client() && typeof client().rpc === 'function'),
+      cacheRows: (R._cache && R._cache.rows) ? R._cache.rows.length : 0,
       lastError: R.lastError
     };
   };
