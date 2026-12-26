@@ -9172,26 +9172,33 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
 
 /* ===== src/content-bindings.js ===== */
 /* ============================================================================
- * content-bindings.js — v18.0 P13 统一内容绑定层（水晶球照片 / 铃铛音乐）
+ * content-bindings.js — v18.0 P13/P15 统一内容绑定层（水晶球照片 / 铃铛音乐）
  *
- * 数据表：public.content_bindings（需先执行 supabase/P13_CONTENT_BINDINGS_SQL.sql）
+ * 数据表：public.content_bindings（最终方案 B SQL：supabase/P13_CONTENT_BINDINGS_SQL_v3.sql）
  *   - object_type: 'crystal_ball' | 'bell'（'gift' 预留，礼物盒继续使用 public.photos）
  *   - object_no  : 1..6（与圣诞树上的挂饰编号一一对应，不使用数组下标作为永久 ID）
  *   - content_type / bucket: crystal_ball -> photo/photos；bell -> music/music
  *   - storage_path: <uid>/<prefix>-<no>-<timestamp>.<ext>（与既有 Storage 策略兼容）
  *
- * 权限边界：
+ * 权限边界（方案 B：公共内容绑定仅限管理员管理）：
  *   - 读取：public 只读（RLS content_bindings_select using true），游客也能看到已绑定内容。
- *   - 写入/替换/删除：必须 CLOUDMEDIA.canUse()（cloud + approved + enabled），
- *     如普通用户只能操作自己的绑定；admin / super_admin 可替换/删除任意编号绑定；
- *     最终以数据库 RLS + Storage 策略为准。
+ *   - 创建/替换/删除：仅已通过审核的 admin / super_admin（前端前置 ADMIN_REQUIRED，
+ *     最终以数据库 RLS 的 public.is_admin() 为准）；普通用户不能占用、替换或删除公共绑定。
  *   - 不提供任何 MOCK 假照片 / 假音频回退；空编号就是「未配置」。
+ *
+ * [P15] Realtime 自动同步：
+ *   - 复用全局唯一 window.SYNC 管理器（不新建第二套连接管理器），由本模块注入轻量
+ *     Supabase Realtime WebSocket transport（Phoenix 协议，零外部依赖）。
+ *   - 订阅 public.content_bindings 的 INSERT / UPDATE / DELETE；收到事件后立即更新
+ *     本地缓存（下一次打开水晶球 / 铃铛即读取最新绑定），并防抖 REST 重新拉取做权威校准。
+ *   - 断线/通道错误自动重连；重复事件由 SYNC 去重（含 commit_timestamp，连续真实更新不误伤）；
+ *     重复订阅幂等；pagehide / 登出时清理订阅、定时器与 WebSocket。
  * ========================================================================== */
 (function () {
   'use strict';
 
   var CB = window.CONTENTBINDINGS = window.CONTENTBINDINGS || {};
-  CB.version = 'P13';
+  CB.version = 'P13/P15 · 2026-12-26';
   CB.MAX_NO = 6;
   CB.KINDS = {
     crystal_ball: { objectType: 'crystal_ball', contentType: 'photo', bucket: 'photos', prefix: 'cball', label: '水晶球', maxNo: 6 },
@@ -9223,19 +9230,23 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
     return CB.lastError;
   }
 
-  /* 统一错误归一化：明确区分「未执行 P13 SQL」与「RLS/权限拒绝」 */
+  /* 统一错误归一化：明确区分「未执行 SQL」/「RLS 权限拒绝」/「前端管理员前置检查」 */
   function normError(e) {
     if (!e) return fail('ERROR', '未知错误');
     if (e.code === 'SCHEMA_MISSING' || e.code === 'SLOT_OCCUPIED' || e.code === 'UPDATE_BLOCKED' ||
-        e.code === 'DELETE_BLOCKED' || e.code === 'NOT_FOUND' || e.code === 'NOT_ENABLED' || e.code === 'BAD_NO') return e;
+        e.code === 'DELETE_BLOCKED' || e.code === 'NOT_FOUND' || e.code === 'NOT_ENABLED' ||
+        e.code === 'BAD_NO' || e.code === 'ADMIN_REQUIRED') return e;
     var msg = e.message || (e.error && e.error.message) || (typeof e === 'string' ? e : '');
     var code = String(e.code || (e.error && e.error.code) || '');
     if (/42P01|PGRST205/i.test(code) || /content_bindings/i.test(msg) &&
         /(does not exist|schema cache|Could not find the table|could not find the table)/i.test(msg)) {
-      return fail('SCHEMA_MISSING', '云端数据库尚未执行 P13_CONTENT_BINDINGS_SQL.sql（public.content_bindings 不存在），请管理员先在 Supabase SQL Editor 执行该文件');
+      return fail('SCHEMA_MISSING', '云端数据库尚未执行最终方案 B SQL（supabase/P13_CONTENT_BINDINGS_SQL_v3.sql，public.content_bindings 不存在），请管理员先在 Supabase SQL Editor 执行该文件');
+    }
+    if (/ADMIN_REQUIRED/i.test(msg)) {
+      return fail('ADMIN_REQUIRED', '仅已通过审核的管理员 / 超级管理员可以管理公共内容绑定');
     }
     if (/row-level security|permission denied|not authorized|42501|new row violates|violates row-level/i.test(msg)) {
-      return fail('RLS_DENIED', '权限不足或被云端安全策略拒绝：普通用户只能管理自己的内容；管理员 / 超级管理员需已通过审核');
+      return fail('RLS_DENIED', '权限不足或被云端安全策略拒绝：只有已通过审核的管理员 / 超级管理员可以管理公共内容绑定');
     }
     return fail(code || 'ERROR', msg || '未知错误');
   }
@@ -9293,9 +9304,461 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
     } catch (e) { return Promise.resolve({ error: e }); }
   }
 
+  /* ==========================================================================
+   * [P15] 轻量 Supabase Realtime transport（Phoenix WebSocket 协议，零外部依赖）
+   * 仅实现项目需要的最小子集：channel / on(postgres_changes, presence) /
+   * subscribe / unsubscribe / track / presenceState，契约与 window.SYNC 兼容。
+   * ======================================================================== */
+  function makeRealtimeTransport() {
+    var cfg = window.__SUPABASE__ || {};
+    var baseUrl = String(cfg.url || '').replace(/\/+$/, '');
+    var apiKey = String(cfg.anonKey || '');
+    var WS = (window && window.WebSocket) || (typeof WebSocket !== 'undefined' ? WebSocket : null);
+    if (!baseUrl || !apiKey || !WS) return null;
+
+    function wsUrl() {
+      var b = baseUrl;
+      if (/^https:\/\//i.test(b)) b = 'wss://' + b.slice(8);
+      else if (/^http:\/\//i.test(b)) b = 'ws://' + b.slice(7);
+      else if (!/^wss?:\/\//i.test(b)) return '';
+      return b + '/realtime/v1/websocket?apikey=' + encodeURIComponent(apiKey) + '&vsn=1.0.0';
+    }
+    function accessToken() {
+      try {
+        var c = client();
+        var r = c && c.auth && typeof c.auth.getSession === 'function' ? c.auth.getSession() : null;
+        var s = r && r.data && r.data.session;
+        return (s && s.access_token) || '';
+      } catch (e) { return ''; }
+    }
+    function canSetTimeout() { return typeof setTimeout === 'function' && typeof clearTimeout === 'function'; }
+    function canSetInterval() { return typeof setInterval === 'function' && typeof clearInterval === 'function'; }
+
+    var channels = {};
+    var socket = null;
+    var socketReady = false;
+    var reconnectTimer = null;
+    var reconnectAttempts = 0;
+    var heartbeatTimer = null;
+    var lastMessageAt = 0;
+    var refSeq = 0;
+    var destroyed = false;
+    var delays = [1000, 2000, 4000, 8000, 16000];
+
+    function nextRef(prefix) {
+      refSeq++;
+      return (prefix || 'p13') + '-' + refSeq;
+    }
+    function activeChannels() {
+      return Object.keys(channels).map(function (k) { return channels[k]; })
+        .filter(function (ch) { return ch.active; });
+    }
+    function channelByTopic(topic) {
+      if (channels[topic]) return channels[topic];
+      var keys = Object.keys(channels);
+      for (var i = 0; i < keys.length; i++) {
+        var ch = channels[keys[i]];
+        if (ch.wireTopic === topic || ch.topic === topic) return ch;
+      }
+      return null;
+    }
+    function sendFrame(obj) {
+      if (!socket || !socketReady) return false;
+      try { socket.send(JSON.stringify(obj)); return true; } catch (e) { return false; }
+    }
+
+    function stopHeartbeat() {
+      if (heartbeatTimer && canSetInterval()) { try { clearInterval(heartbeatTimer); } catch (e) { } }
+      heartbeatTimer = null;
+    }
+    function startHeartbeat() {
+      stopHeartbeat();
+      if (!canSetInterval()) return;
+      lastMessageAt = Date.now();
+      heartbeatTimer = setInterval(function () {
+        if (!socket || !socketReady) return;
+        if (Date.now() - lastMessageAt > 70000) {
+          try { socket.close(); } catch (e) { }
+          return;
+        }
+        sendFrame({ topic: 'phoenix', event: 'heartbeat', payload: {}, ref: nextRef('hb') });
+      }, 25000);
+      if (heartbeatTimer && typeof heartbeatTimer.unref === 'function') heartbeatTimer.unref();
+    }
+
+    function scheduleReconnect() {
+      if (destroyed || reconnectTimer || !canSetTimeout()) return;
+      if (!activeChannels().length) return;
+      var delay = delays[Math.min(reconnectAttempts, delays.length - 1)];
+      reconnectAttempts++;
+      reconnectTimer = setTimeout(function () {
+        reconnectTimer = null;
+        if (destroyed || activeChannels().length === 0) return;
+        connect();
+      }, delay);
+      if (reconnectTimer && typeof reconnectTimer.unref === 'function') reconnectTimer.unref();
+    }
+    function cancelReconnect() {
+      if (reconnectTimer && canSetTimeout()) { try { clearTimeout(reconnectTimer); } catch (e) { } }
+      reconnectTimer = null;
+    }
+
+    function closeSocket(notifyError) {
+      stopHeartbeat();
+      var s = socket;
+      socket = null;
+      socketReady = false;
+      if (s) {
+        try { s.onopen = null; s.onmessage = null; s.onerror = null; s.onclose = null; } catch (e) { }
+        try { s.close(1000, 'client_close'); } catch (e2) { try { s.close(); } catch (e3) { } }
+      }
+      Object.keys(channels).forEach(function (k) {
+        var ch = channels[k];
+        ch.joined = false;
+        if (notifyError && ch.active && ch.state !== 'closed') {
+          ch.state = 'CHANNEL_ERROR';
+          ch._notify('CHANNEL_ERROR');
+        }
+      });
+    }
+
+    function connect() {
+      if (destroyed || socket || !WS) return;
+      var url = wsUrl();
+      if (!url) return;
+      var s = null;
+      try { s = new WS(url); } catch (e) { s = null; }
+      if (!s) {
+        Object.keys(channels).forEach(function (k) {
+          var ch = channels[k];
+          if (ch.active) { ch.state = 'CHANNEL_ERROR'; ch.joined = false; ch._notify('CHANNEL_ERROR'); }
+        });
+        scheduleReconnect();
+        return;
+      }
+      socket = s;
+      socketReady = false;
+      s.onopen = function () {
+        if (socket !== s) return;
+        socketReady = true;
+        reconnectAttempts = 0;
+        cancelReconnect();
+        startHeartbeat();
+        Object.keys(channels).forEach(function (k) {
+          var ch = channels[k];
+          if (ch.active && !ch.joined) ch._join();
+        });
+      };
+      s.onmessage = function (ev) {
+        if (socket !== s) return;
+        lastMessageAt = Date.now();
+        onMessage(ev && ev.data);
+      };
+      s.onerror = function () { /* 浏览器随后触发 onclose；由 onclose 统一处理重连 */ };
+      s.onclose = function () {
+        if (socket !== s) return;
+        handleSocketClose();
+      };
+    }
+
+    function handleSocketClose() {
+      closeSocket(true);
+      scheduleReconnect();
+    }
+
+    function onMessage(raw) {
+      if (typeof raw !== 'string') {
+        try { raw = String(raw); } catch (e) { return; }
+      }
+      var msg = null;
+      try { msg = JSON.parse(raw); } catch (e2) { return; }
+      if (!msg || !msg.event) return;
+      if (msg.event === 'phx_reply') { handleReply(msg); return; }
+      var ch = channelByTopic(msg.topic);
+      if (!ch) return;
+      if (msg.event === 'phx_error') {
+        ch.joined = false;
+        ch.state = 'CHANNEL_ERROR';
+        ch._notify('CHANNEL_ERROR');
+        return;
+      }
+      if (msg.event === 'phx_close') {
+        ch.joined = false;
+        ch.state = 'CLOSED';
+        ch._notify('CLOSED');
+        return;
+      }
+      if (msg.event === 'postgres_changes') { dispatchPostgresChanges(ch, msg.payload || {}); return; }
+      if (msg.event === 'presence_state' || msg.event === 'presence_diff') {
+        applyPresence(ch, msg.event, msg.payload || {});
+        return;
+      }
+    }
+
+    function handleReply(msg) {
+      if (msg.topic === 'phoenix') return; // heartbeat reply
+      var ch = channelByTopic(msg.topic);
+      if (!ch) return;
+      if (msg.ref && ch.joinRef && msg.ref !== ch.joinRef) return; // 过期 join 的应答
+      var payload = msg.payload || {};
+      if (payload.status === 'ok') {
+        var resp = payload.response || {};
+        ch.serverBindings = resp.postgres_changes || [];
+        ch.state = 'SUBSCRIBED';
+        ch._notify('SUBSCRIBED');
+      } else {
+        ch.joined = false;
+        ch.state = 'CHANNEL_ERROR';
+        ch._notify('CHANNEL_ERROR', payload);
+      }
+    }
+
+    function convertValue(type, value) {
+      if (value == null) return value;
+      if (type === 'int2' || type === 'int4' || type === 'int8' || type === 'numeric' ||
+          type === 'float4' || type === 'float8' || type === 'oid') {
+        var n = Number(value);
+        return isNaN(n) ? value : n;
+      }
+      if (type === 'bool') return value === true || value === 't' || value === 'true';
+      if (type === 'json' || type === 'jsonb') {
+        if (typeof value !== 'string') return value;
+        try { return JSON.parse(value); } catch (e) { return value; }
+      }
+      if (type === 'timestamp' || type === 'timestamptz') {
+        return typeof value === 'string' ? value.replace(' ', 'T') : value;
+      }
+      return value;
+    }
+    function convertRecord(columns, record) {
+      var out = {};
+      if (!record || typeof record !== 'object') return out;
+      var byName = {};
+      (columns || []).forEach(function (c) { if (c && c.name) byName[c.name] = c.type || ''; });
+      Object.keys(record).forEach(function (k) {
+        out[k] = byName[k] ? convertValue(byName[k], record[k]) : record[k];
+      });
+      return out;
+    }
+    function normalizePgPayload(p) {
+      var data = p && p.data;
+      if (data && typeof data === 'object') {
+        var type = String(data.type || '').toUpperCase();
+        var cols = data.columns || [];
+        return {
+          ids: p.ids || [],
+          schema: data.schema || '',
+          table: data.table || '',
+          commit_timestamp: data.commit_timestamp || '',
+          eventType: type,
+          new: convertRecord(cols, data.record || {}),
+          old: convertRecord(cols, data.old_record || {}),
+          errors: data.errors || null
+        };
+      }
+      return {
+        ids: (p && p.ids) || [],
+        schema: (p && p.schema) || '',
+        table: (p && p.table) || '',
+        commit_timestamp: (p && p.commit_timestamp) || '',
+        eventType: String((p && (p.eventType || p.type)) || '').toUpperCase(),
+        new: (p && p.new) || {},
+        old: (p && p.old) || {},
+        errors: (p && p.errors) || null
+      };
+    }
+    function dispatchPostgresChanges(ch, payload) {
+      var norm = normalizePgPayload(payload);
+      ch.handlers.slice().forEach(function (h) {
+        if (h.type !== 'postgres_changes') return;
+        var f = h.filter || {};
+        if (f.schema && f.schema !== '*' && f.schema !== norm.schema) return;
+        if (f.table && f.table !== '*' && f.table !== norm.table) return;
+        if (f.event && f.event !== '*' && String(f.event).toUpperCase() !== norm.eventType) return;
+        if (f.filter) return; // 项目内未使用列过滤；超出最小子集时不伪造匹配
+        try { h.cb(norm, ch.joinRef); } catch (e) { }
+      });
+    }
+    function applyPresence(ch, event, payload) {
+      if (event === 'presence_state') {
+        ch.presence = payload || {};
+      } else if (event === 'presence_diff') {
+        var state = ch.presence || {};
+        var joins = (payload && payload.joins) || {};
+        var leaves = (payload && payload.leaves) || {};
+        Object.keys(joins).forEach(function (k) {
+          var arr = state[k] || [];
+          state[k] = arr.concat(joins[k] || []);
+        });
+        Object.keys(leaves).forEach(function (k) {
+          var arr = state[k] || [];
+          var left = leaves[k] || [];
+          state[k] = arr.filter(function (x) {
+            return !left.some(function (y) { return JSON.stringify(y) === JSON.stringify(x); });
+          });
+          if (!state[k].length) delete state[k];
+        });
+        ch.presence = state;
+      }
+      ch.handlers.slice().forEach(function (h) {
+        if (h.type !== 'presence') return;
+        var ev = (h.filter && h.filter.event) || 'sync';
+        if (ev === 'sync' || ev === '*') {
+          try { h.cb({ event: 'sync' }, ch.joinRef); } catch (e) { }
+        }
+      });
+    }
+
+    function buildConfig(ch) {
+      var raw = [];
+      ch.handlers.forEach(function (h) {
+        if (h.type !== 'postgres_changes') return;
+        var f = h.filter || {};
+        raw.push({
+          event: String(f.event || '*').toUpperCase(),
+          schema: f.schema || 'public',
+          table: f.table || '*',
+          filter: f.filter || ''
+        });
+      });
+      // 同一 schema/table/filter 已有 '*' 时，服务端只保留 '*'，避免同一变更重复下发
+      var stars = {};
+      raw.forEach(function (f) { if (f.event === '*') stars[f.schema + '|' + f.table + '|' + f.filter] = true; });
+      var seen = {}, out = [];
+      raw.forEach(function (f) {
+        var k = f.event + '|' + f.schema + '|' + f.table + '|' + f.filter;
+        if (seen[k]) return;
+        if (f.event !== '*' && stars[f.schema + '|' + f.table + '|' + f.filter]) return;
+        seen[k] = true;
+        out.push(f);
+      });
+      return { broadcast: { ack: false, self: false }, presence: { key: '' }, postgres_changes: out, private: false };
+    }
+
+    function Channel(topic, opts) {
+      this.topic = String(topic || '');
+      this.wireTopic = 'realtime:' + this.topic;
+      this.options = opts || {};
+      this.handlers = [];
+      this.state = 'closed';
+      this.active = false;
+      this.joined = false;
+      this.joinRef = null;
+      this.serverBindings = [];
+      this.statusCb = null;
+      this.presence = {};
+      this.trackPayload = null;
+    }
+    Channel.prototype.on = function (type, filter, cb) {
+      if (typeof cb !== 'function') return this;
+      this.handlers.push({ type: String(type || '').toLowerCase(), filter: filter || {}, cb: cb });
+      return this;
+    };
+    Channel.prototype._notify = function (st, err) {
+      if (typeof this.statusCb === 'function') {
+        try { this.statusCb(st, err); } catch (e) { }
+      }
+    };
+    Channel.prototype._join = function () {
+      if (destroyed || !this.active) return;
+      if (!socket || !socketReady) { connect(); return; }
+      var ref = nextRef('join');
+      this.joinRef = ref;
+      this.joined = true;
+      this.state = 'joining';
+      var payload = { config: buildConfig(this) };
+      var tok = accessToken();
+      if (tok) payload.access_token = tok;
+      sendFrame({ topic: this.wireTopic, event: 'phx_join', payload: payload, ref: ref, join_ref: ref });
+    };
+    Channel.prototype.subscribe = function (cb) {
+      if (typeof cb === 'function') this.statusCb = cb;
+      this.active = true;
+      if (socket && socketReady) {
+        if (this.state === 'SUBSCRIBED' && this.joined) {
+          this._notify('SUBSCRIBED');
+          return this;
+        }
+        if (this.state === 'joining' && this.joined) return this;
+        this._join();
+        return this;
+      }
+      if (!socket) {
+        this.state = 'joining';
+        this.joined = false;
+        connect();
+      }
+      return this;
+    };
+    Channel.prototype.unsubscribe = function () {
+      this.active = false;
+      if (socket && socketReady && this.wireTopic) {
+        sendFrame({ topic: this.wireTopic, event: 'phx_leave', payload: {}, ref: nextRef('leave') });
+      }
+      delete channels[this.topic];
+      this.state = 'closed';
+      this.joined = false;
+      this.statusCb = null;
+      this.handlers = [];
+      if (!activeChannels().length) {
+        cancelReconnect();
+        closeSocket(false);
+      }
+      return Promise.resolve('ok');
+    };
+    Channel.prototype.track = function (payload) {
+      this.trackPayload = payload || {};
+      if (this.state === 'SUBSCRIBED') {
+        sendFrame({
+          topic: this.wireTopic,
+          event: 'presence',
+          payload: { type: 'presence', event: 'track', payload: this.trackPayload },
+          ref: nextRef('pres')
+        });
+      }
+      return Promise.resolve('ok');
+    };
+    Channel.prototype.presenceState = function () { return this.presence || {}; };
+
+    var transport = {
+      channel: function (topic, opts) {
+        if (channels[topic] && channels[topic].active) return channels[topic];
+        var ch = new Channel(topic, opts);
+        channels[topic] = ch;
+        return ch;
+      },
+      close: function () {
+        cancelReconnect();
+        closeSocket(false);
+        Object.keys(channels).forEach(function (k) {
+          var ch = channels[k];
+          ch.joined = false;
+          ch.state = 'CLOSED';
+        });
+      },
+      destroy: function () {
+        destroyed = true;
+        this.close();
+        channels = {};
+      },
+      diag: function () {
+        return {
+          connected: !!(socket && socketReady),
+          hasSocket: !!socket,
+          channels: Object.keys(channels).map(function (k) {
+            return { topic: k, state: channels[k].state, active: !!channels[k].active };
+          }),
+          reconnectAttempts: reconnectAttempts
+        };
+      }
+    };
+    return transport;
+  }
+
   /* ---------------- 读取（公开只读） ---------------- */
   CB.refresh = function (kind) {
     if (!CB.KINDS[kind]) return Promise.resolve({ ok: false, rows: [], error: fail('BAD_KIND', '未知对象类型') });
+    try { ensureRealtime(); } catch (eRt) { }
     if (!publicReadable()) {
       errors[kind] = null;
       return Promise.resolve({ ok: false, skipped: true, rows: [], error: fail('NOT_CLOUD', '当前不在云端模式') });
@@ -9341,6 +9804,7 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
   };
 
   CB.refreshAll = function () {
+    try { ensureRealtime(); } catch (eRt) { }
     return Promise.all([CB.refresh('crystal_ball'), CB.refresh('bell')]);
   };
 
@@ -9368,17 +9832,19 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
   };
   CB.formatError = normError;
 
-  /* ---------------- 上传 / 替换 ---------------- */
+  /* ---------------- 上传 / 替换（方案 B：仅管理员） ---------------- */
   CB.upload = function (kind, no, file) {
     var def = CB.KINDS[kind];
     if (!def) return Promise.resolve({ ok: false, error: fail('BAD_KIND', '未知对象类型') });
     var n = Number(no);
     if (!(n >= 1 && n <= CB.MAX_NO)) return Promise.resolve({ ok: false, error: fail('BAD_NO', def.label + '编号必须为 1..' + CB.MAX_NO) });
     if (!canUse()) return Promise.resolve({ ok: false, skipped: true, error: fail('NOT_ENABLED', '云端未启用或无权限（需已通过审核）') });
+    if (!isAdmin()) {
+      return Promise.resolve({ ok: false, skipped: true, error: fail('ADMIN_REQUIRED', '仅已通过审核的管理员 / 超级管理员可以管理公共内容绑定') });
+    }
     if (!file || !file.blob) return Promise.resolve({ ok: false, error: fail('NO_BLOB', '未选择文件') });
 
     var c = client();
-    var admin = isAdmin();
     var mime = file.mime || file.blob.type || (def.bucket === 'photos' ? 'image/jpeg' : 'audio/mpeg');
     var path = objectPath(def, n, file.name || (def.prefix + '-' + n));
     return c.storage.from(def.bucket).upload(path, file.blob, { contentType: mime, upsert: false }).then(function (up) {
@@ -9418,11 +9884,6 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
             return { ok: true, path: path, publicUrl: saved.publicUrl, slot: n, object_no: n, kind: kind, replaced: false, row: saved, error: null };
           });
         }
-        if (existing.owner_id !== uid() && !admin) {
-          return cleanupObject(c, def.bucket, path).then(function () {
-            return { ok: false, error: fail('SLOT_OCCUPIED', def.label + ' ' + n + ' 已绑定其他成员的内容'), slot: n };
-          });
-        }
         var oldPath = existing.storage_path;
         return Promise.resolve(c.from('content_bindings').update(fields).eq('id', existing.id)).then(function (upd) {
           if (upd && upd.error) {
@@ -9451,21 +9912,22 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
     }).catch(function (e) { return { ok: false, error: normError(e) }; });
   };
 
-  /* ---------------- 删除（数据库记录 + Storage 对象） ---------------- */
+  /* ---------------- 删除（方案 B：仅管理员；数据库记录 + Storage 对象） ---------------- */
   CB.remove = function (kind, no) {
     var def = CB.KINDS[kind];
     if (!def) return Promise.resolve({ ok: false, error: fail('BAD_KIND', '未知对象类型') });
     var n = Number(no);
     if (!(n >= 1 && n <= CB.MAX_NO)) return Promise.resolve({ ok: false, error: fail('BAD_NO', def.label + '编号必须为 1..' + CB.MAX_NO) });
     if (!canUse()) return Promise.resolve({ ok: false, skipped: true, error: fail('NOT_ENABLED', '云端未启用或无权限（需已通过审核）') });
+    if (!isAdmin()) {
+      return Promise.resolve({ ok: false, skipped: true, error: fail('ADMIN_REQUIRED', '仅已通过审核的管理员 / 超级管理员可以管理公共内容绑定') });
+    }
     var c = client();
-    var admin = isAdmin();
     var q = c.from('content_bindings').select('id,owner_id,storage_path').eq('object_type', kind).eq('object_no', n);
-    if (!admin) q = q.eq('owner_id', uid());
     return Promise.resolve(q.maybeSingle()).then(function (r) {
       if (r && r.error) return { ok: false, error: normError(r.error) };
       var row = r && r.data;
-      if (!row) return { ok: false, error: fail('NOT_FOUND', '云端无该绑定记录或无权删除') };
+      if (!row) return { ok: false, error: fail('NOT_FOUND', '云端无该绑定记录') };
       return Promise.resolve(c.from('content_bindings').delete().eq('id', row.id)).then(function (d) {
         if (d && d.error) return { ok: false, error: normError(d.error) };
         var deleted = Array.isArray(d && d.data) ? d.data.length : -1;
@@ -9480,14 +9942,225 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
     }).catch(function (e) { return { ok: false, error: normError(e) }; });
   };
 
+  /* ==========================================================================
+   * [P15] CONTENTBINDINGS Realtime 订阅与生命周期
+   * ======================================================================== */
+  var rtState = {
+    bound: false,
+    started: false,
+    topic: 'p13:content_bindings',
+    sub: null,
+    transport: null,
+    ownTransport: false,
+    refreshTimers: { crystal_ball: null, bell: null }
+  };
+
+  function clearRefreshTimers() {
+    Object.keys(rtState.refreshTimers).forEach(function (k) {
+      if (rtState.refreshTimers[k] && typeof clearTimeout === 'function') {
+        try { clearTimeout(rtState.refreshTimers[k]); } catch (e) { }
+      }
+      rtState.refreshTimers[k] = null;
+    });
+  }
+  function scheduleRefresh(kind) {
+    if (!CB.KINDS[kind]) return;
+    if (typeof setTimeout !== 'function') return;
+    if (rtState.refreshTimers[kind]) {
+      try { clearTimeout(rtState.refreshTimers[kind]); } catch (e) { }
+    }
+    rtState.refreshTimers[kind] = setTimeout(function () {
+      rtState.refreshTimers[kind] = null;
+      if (!publicReadable()) return;
+      CB.refresh(kind);
+    }, 80);
+  }
+  function kindOfRow(row) {
+    return (row && CB.KINDS[row.object_type]) ? row.object_type : null;
+  }
+  function findKindById(id) {
+    if (id == null) return null;
+    var kinds = Object.keys(CB.KINDS);
+    for (var i = 0; i < kinds.length; i++) {
+      var map = cache[kinds[i]] || {};
+      var nos = Object.keys(map);
+      for (var j = 0; j < nos.length; j++) {
+        if (map[nos[j]] && String(map[nos[j]].id) === String(id)) return kinds[i];
+      }
+    }
+    return null;
+  }
+  function handleRealtimeEvent(payload, type) {
+    if (!payload) return;
+    var ev = String(payload.eventType || type || '').toUpperCase();
+    var newRow = payload.new || {};
+    var oldRow = payload.old || {};
+    var newKind = kindOfRow(newRow);
+    var oldKind = kindOfRow(oldRow) || (oldRow && oldRow.id != null ? findKindById(oldRow.id) : null);
+    var kind = newKind || oldKind;
+
+    if (ev === 'INSERT' || ev === 'UPDATE') {
+      var row = normalizeRow(newRow);
+      if (row) {
+        cache[row.object_type][row.object_no] = row;
+        loaded[row.object_type] = true;
+        errors[row.object_type] = null;
+        notify(row.object_type);
+        kind = row.object_type;
+      }
+    } else if (ev === 'DELETE') {
+      var removedKind = null;
+      if (oldRow.id != null || oldRow.object_no != null) {
+        Object.keys(cache).forEach(function (k) {
+          var map = cache[k];
+          Object.keys(map).forEach(function (no) {
+            var r = map[no];
+            if (!r) return;
+            if ((oldRow.id != null && String(r.id) === String(oldRow.id)) ||
+                (oldRow.object_no != null && (!oldKind || oldKind === k) && Number(r.object_no) === Number(oldRow.object_no))) {
+              delete map[no];
+              removedKind = k;
+              notify(k);
+            }
+          });
+        });
+      }
+      if (removedKind) kind = removedKind;
+      else if (kind) notify(kind);
+    }
+    if (newKind && oldKind && newKind !== oldKind) {
+      scheduleRefresh(newKind);
+      scheduleRefresh(oldKind);
+      return;
+    }
+    if (kind) scheduleRefresh(kind);
+    else { scheduleRefresh('crystal_ball'); scheduleRefresh('bell'); }
+  }
+
+  function bindRealtimeEvents() {
+    if (rtState.bound) return;
+    rtState.bound = true;
+    try {
+      if (typeof SB().onChange === 'function') {
+        SB().onChange(function (type) {
+          if (type === 'SIGNED_OUT' || type === 'SESSION' || type === 'USER' || type === 'PASSWORD_RECOVERY') {
+            if (!publicReadable()) { stopRealtime(false); return; }
+            restartRealtime();
+          }
+        });
+      }
+    } catch (e) { }
+    try {
+      if (window && typeof window.addEventListener === 'function') {
+        window.addEventListener('pagehide', onPageHide);
+        window.addEventListener('pageshow', function (ev) {
+          if (ev && ev.persisted && publicReadable()) CB.refreshAll();
+        });
+      }
+    } catch (e2) { }
+  }
+
+  function ensureRealtime() {
+    if (!publicReadable()) return false;
+    var S = window.SYNC;
+    if (!S || typeof S.subscribe !== 'function' || typeof S.setTransport !== 'function') return false;
+    bindRealtimeEvents();
+
+    var rt = S.transport;
+    if (!rt || typeof rt.channel !== 'function') {
+      if (!rtState.ownTransport || !rtState.transport) {
+        rt = makeRealtimeTransport();
+        if (!rt) return false;
+        rtState.transport = rt;
+        rtState.ownTransport = true;
+      }
+      rt = rtState.transport;
+      S.setTransport(rt);
+    }
+    if (!S.TOPICS) S.TOPICS = {};
+    if (!S.TOPICS.bindings) S.TOPICS.bindings = 'p13:content_bindings';
+    rtState.topic = S.TOPICS.bindings;
+    if (!S.enabled) {
+      var enabled = false;
+      try { enabled = S.enable(true); } catch (e) { enabled = false; }
+      if (!enabled) return false;
+    }
+    if (!rtState.sub) {
+      rtState.sub = S.subscribe(rtState.topic, { event: '*', schema: 'public', table: 'content_bindings' }, handleRealtimeEvent);
+    }
+    rtState.started = true;
+    return true;
+  }
+
+  function stopRealtime(closeTransport) {
+    clearRefreshTimers();
+    var S = window.SYNC;
+    if (rtState.sub) { try { rtState.sub(); } catch (e) { } rtState.sub = null; }
+    if (S && rtState.topic && typeof S.unsubscribe === 'function') {
+      try { S.unsubscribe(rtState.topic); } catch (e2) { }
+    }
+    if (closeTransport && rtState.transport && typeof rtState.transport.close === 'function') {
+      try { rtState.transport.close(); } catch (e3) { }
+    }
+    rtState.started = false;
+  }
+
+  function restartRealtime() {
+    clearRefreshTimers();
+    var S = window.SYNC;
+    if (rtState.sub) { try { rtState.sub(); } catch (e) { } rtState.sub = null; }
+    if (S && rtState.topic && typeof S.unsubscribe === 'function') {
+      try { S.unsubscribe(rtState.topic); } catch (e2) { }
+    }
+    rtState.started = false;
+    return ensureRealtime();
+  }
+
+  function onPageHide() {
+    clearRefreshTimers();
+    var S = window.SYNC;
+    if (rtState.sub) { try { rtState.sub(); } catch (e) { } rtState.sub = null; }
+    if (S) {
+      if (rtState.topic && typeof S.unsubscribe === 'function') { try { S.unsubscribe(rtState.topic); } catch (e2) { } }
+      if (typeof S.disable === 'function') { try { S.disable(); } catch (e3) { } }
+    }
+    if (rtState.transport && typeof rtState.transport.close === 'function') {
+      try { rtState.transport.close(); } catch (e4) { }
+    }
+    rtState.started = false;
+  }
+
+  CB.startRealtime = ensureRealtime;
+  CB.stopRealtime = function () { stopRealtime(true); };
+
   CB.diag = function () {
+    var S = window.SYNC;
     return {
       version: CB.version, maxNo: CB.MAX_NO,
       cloudMode: SB().mode || '', canUse: canUse(), admin: isAdmin(),
       status: { crystal_ball: CB.status('crystal_ball'), bell: CB.status('bell') },
+      realtime: {
+        started: !!rtState.started,
+        topic: rtState.topic,
+        hasTransport: !!(S && S.transport),
+        sync: (S && typeof S.status === 'function') ? S.status() : 'off',
+        transport: (rtState.transport && typeof rtState.transport.diag === 'function') ? rtState.transport.diag() : null
+      },
       lastError: CB.lastError
     };
   };
+
+  /* 页面销毁 / 会话切换：尽早挂接监听（DOMContentLoaded 早于 auth.js 的 start） */
+  function initLifecycle() {
+    try { bindRealtimeEvents(); } catch (e) { }
+  }
+  if (typeof document !== 'undefined' && document && typeof document.addEventListener === 'function') {
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', initLifecycle);
+    } else {
+      initLifecycle();
+    }
+  }
 
   window.CONTENTBINDINGS = CB;
 })();
@@ -9718,7 +10391,8 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
  *
  * 设计目标（唯一连接管理器）：
  *   - 全局只此一个 SYNC 实例；app_settings / photos / music_tracks / presence /
- *     chat_messages 全部共用它，禁止各模块自建连接。chat.js（C 线）复用本模块。
+ *     chat_messages / content_bindings 全部共用它，禁止各模块自建连接。chat.js（C 线）与
+ *     content-bindings.js（P15）复用本模块。
  *   - 传输层可注入：SYNC.setTransport(rt)。默认 rt=null → 完全本地，行为不变。
  *     rt 契约（与 supabase-js Realtime 兼容的最小子集）：
  *       rt.channel(topic, opts) -> ch
@@ -9735,7 +10409,7 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
   'use strict';
 
   var S = window.SYNC = window.SYNC || {};
-  S.version = 'P5-B7 · 2026-12-19';
+  S.version = 'P5-B7/P15 · 2026-12-26';
   S.enabled = false;
   S.approved = false;
   S.transport = null;
@@ -9746,7 +10420,8 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
     photos: 'p5:photos',
     music: 'p5:music_tracks',
     presence: 'p5:presence',
-    chat: 'p5:chat_messages'
+    chat: 'p5:chat_messages',
+    bindings: 'p13:content_bindings'
   };
   S.TOPICS = TOPICS;
 
@@ -9757,6 +10432,7 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
   var presenceSubs = [];    // 在线人数变化订阅
   var statusSubs = [];      // 连接状态变化订阅
   var reconnectTimer = null;
+  var reconnectTopics = {};
   var backoff = [1000, 2000, 4000, 8000, 16000];
   var backoffIdx = 0;
 
@@ -9786,7 +10462,7 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
   S.disable = function () {
     S.enabled = false; S.approved = false;
     Object.keys(channels).forEach(function (t) { S.unsubscribe(t); });
-    channels = {}; online = {}; seen = {};
+    channels = {}; online = {}; seen = {}; reconnectTopics = {};
     if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
     emitStatus('disabled');
     emitPresence();
@@ -9800,7 +10476,9 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
     presenceSubs.slice().forEach(function (fn) { try { fn(n, S.onlineUsers()); } catch (e) { } });
   }
 
-  /* 事件去重：同一 topic:event:id 在 TTL 窗口内只处理一次 */
+  /* 事件去重：同一 topic:event:id(+时间戳) 在 TTL 窗口内只处理一次。
+   * P15：时间戳纳入 commit_timestamp / updated_at，避免同一行 60 秒内的两次真实 UPDATE
+   * 被误判为重复事件；同一提交的重复投递仍共享相同时间戳，可正常去重。 */
   S.isDuplicate = function (topic, event, id) {
     var k = topic + ':' + event + ':' + (id == null ? '' : String(id));
     var t = seen[k];
@@ -9808,6 +10486,15 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
     seen[k] = now();
     return false;
   };
+  function dedupeKey(payload, type) {
+    var p = payload || {};
+    var newRec = p.new || {};
+    var oldRec = p.old || {};
+    var id = (type === 'DELETE') ? oldRec.id : newRec.id;
+    if (id == null) return null;
+    var stamp = p.commit_timestamp || (type === 'DELETE' ? '' : (newRec.updated_at || newRec.created_at || ''));
+    return String(id) + '|' + String(stamp);
+  }
 
   /* 订阅频道（幂等按 handler 去重）。返回取消函数。 */
   S.subscribe = function (topic, opts, onEvent) {
@@ -9843,29 +10530,16 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
             var type = (payload && payload.eventType) || ev;
             // 按 topic 目标表严格过滤（payload.table 存在时）
             if (tableFilter && payload && payload.table && payload.table !== tableFilter) return;
-            if (type === 'INSERT' || type === 'UPDATE') {
-              var rec = (payload && payload.new) || {};
-              if (S.isDuplicate(topic, type, rec.id)) return;
-            } else if (type === 'DELETE') {
-              // DELETE 按 payload.old.id 去重，防止重复分发
-              var old = (payload && payload.old) || {};
-              if (old.id != null && S.isDuplicate(topic, type, old.id)) return;
-            }
+            var key = dedupeKey(payload, type);
+            if (key != null && S.isDuplicate(topic, type, key)) return;
             entry.handlers.slice().forEach(function (fn) {
               try { fn(payload, type); } catch (e) { }
             });
           });
         });
       }
-      if (ch.subscribe) {
-        entry.status = 'subscribing';
-        ch.subscribe(function (st) {
-          entry.status = st; // 'SUBSCRIBED' | 'CHANNEL_ERROR' | 'TIMED_OUT' | 'CLOSED'
-          if (st === 'SUBSCRIBED') { backoffIdx = 0; emitStatus('connected'); }
-          else if (st === 'CHANNEL_ERROR' || st === 'TIMED_OUT') { emitStatus('error'); scheduleReconnect(topic); }
-          else if (st === 'CLOSED') { emitStatus('disconnected'); }
-        });
-      }
+      entry.status = 'subscribing';
+      subscribeCallback(topic, entry);
     }
     if (typeof onEvent === 'function' && entry.handlers.indexOf(onEvent) < 0) {
       entry.handlers.push(onEvent);
@@ -9892,23 +10566,37 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
     return Promise.resolve();
   };
 
+  function subscribeCallback(topic, entry) {
+    if (!entry || !entry.ch || !entry.ch.subscribe) return;
+    entry.ch.subscribe(function (st) {
+      entry.status = st; // 'SUBSCRIBED' | 'CHANNEL_ERROR' | 'TIMED_OUT' | 'CLOSED'
+      if (st === 'SUBSCRIBED') { backoffIdx = 0; emitStatus('connected'); }
+      else if (st === 'CHANNEL_ERROR' || st === 'TIMED_OUT') { emitStatus('error'); scheduleReconnect(topic); }
+      else if (st === 'CLOSED') { emitStatus('disconnected'); scheduleReconnect(topic); }
+    });
+  }
+
+  function resubscribeTopic(topic) {
+    var entry = channels[topic];
+    if (!entry || !entry.ch || !entry.ch.subscribe) return;
+    entry.status = 'subscribing';
+    subscribeCallback(topic, entry);
+  }
+
   function scheduleReconnect(topic) {
-    if (reconnectTimer || !S.enabled) return;
+    if (!S.enabled) return;
+    if (topic) reconnectTopics[topic] = true;
+    if (reconnectTimer) return;
     var delay = backoff[Math.min(backoffIdx, backoff.length - 1)];
     backoffIdx++;
     emitStatus('reconnecting');
     reconnectTimer = setTimeout(function () {
       reconnectTimer = null;
+      var list = Object.keys(reconnectTopics);
+      reconnectTopics = {};
       if (!S.enabled || !S.canUse()) return;
-      var entry = channels[topic];
-      if (entry && entry.ch && entry.ch.subscribe) {
-        entry.status = 'subscribing';
-        entry.ch.subscribe(function (st) {
-          entry.status = st;
-          if (st === 'SUBSCRIBED') { backoffIdx = 0; emitStatus('connected'); }
-          else scheduleReconnect(topic);
-        });
-      }
+      if (!list.length && topic) list = [topic];
+      list.forEach(resubscribeTopic);
     }, delay);
   }
 
@@ -15502,7 +16190,7 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
       tracks: [], trackCursor: 0, tracksLoaded: false, tracksLoading: false,
       tracksTriedAt: -1e9, trackError: '', source: '', trackName: '',
       audio: null, token: 0, playing: false, ornId: '', pausedOrig: false, origSrc: '',
-      startedAt: 0, animStart: 0, timer: 0, clipSeconds: BELL_CLIP_SECONDS,
+      boundUrl: '', startedAt: 0, animStart: 0, timer: 0, clipSeconds: BELL_CLIP_SECONDS,
       ghostId: '', ghostStart: 0, ghostUntil: 0,
       feedback: '', feedbackUntil: 0, feedbackOrnId: ''
     },
@@ -17345,6 +18033,7 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
     releaseBellAudio(a);
     bell.playing = false;
     bell.ornId = '';
+    bell.boundUrl = '';
     if (!opts.keepOriginalPause) {
       if (opts.restoreOriginal && !opts.interrupted) restoreOriginalAfterBell();
       else { bell.pausedOrig = false; bell.origSrc = ''; }
@@ -17405,6 +18094,7 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
     bell.startedAt = now;
     bell.trackName = track.name || '圣诞歌曲';
     bell.source = track.source || 'public';
+    bell.boundUrl = (track.source === 'binding') ? String(track.url || '') : '';
     bell.feedback = '';
     bell.feedbackUntil = 0;
     setA11y('正在播放铃声片段 · ' + bell.trackName + '（约 ' + Math.round(bell.clipSeconds) + ' 秒）');
@@ -18381,6 +19071,49 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
     if (playBtn && playBtn.addEventListener) playBtn.addEventListener('click', onMusicControlCapture, true);
     /* 公开曲目只读预取：等 AUTH 的 DOMContentLoaded 初始化 SUPACLOUD 后再查一次 */
     loadPublicTracks(true);
+    /* [P15] CONTENTBINDINGS Realtime 刷新后，当前已展开的水晶球 / 正在播放的绑定铃声
+     * 无需刷新页面即可同步到最新公共绑定（不改变既有视觉与播放逻辑）。 */
+    try {
+      var CBv = bindingsApi();
+      if (CBv && typeof CBv.onChange === 'function') {
+        CBv.onChange(function (kind) {
+          if (kind === 'crystal_ball') {
+            var c = S.crystal;
+            if (!c.ornId || c.phase === 'idle' || c.phase === 'closing' || c.phase === 'viewer') return;
+            var orn = findOrnById(c.ornId);
+            if (!orn) return;
+            var bound = boundCrystalPhoto(orn);
+            if (bound) {
+              c.photo = bound; c.slot = bound.slot;
+              c.rect = crystalCardRect(bound, orn);
+              if (c.phase === 'empty') {
+                c.phase = 'opening'; c.amount = S.reduced ? 1 : 0; c.openedAt = nowSec();
+                c.emptyUntil = 0; c.viewerOpened = false;
+                if (S.reduced) c.phase = 'open';
+                setA11y('水晶球 ' + ornNumber(orn) + ' 的照片已更新，轻触照片可放大查看');
+              }
+            } else if (c.phase !== 'empty') {
+              c.phase = 'empty'; c.photo = null; c.slot = ''; c.amount = 0; c.rect = null;
+              c.emptyUntil = nowSec() + 2.4;
+              setA11y('水晶球 ' + ornNumber(orn) + ' 里还没有照片');
+            }
+          } else if (kind === 'bell') {
+            var bell = S.bell;
+            if (!bell.playing || !bell.ornId || bell.source !== 'binding') return;
+            var bOrn = findOrnById(bell.ornId);
+            if (!bOrn) return;
+            var row = CBv.get('bell', ornNumber(bOrn));
+            var newUrl = (row && row.publicUrl) ? String(row.publicUrl) : '';
+            if (!newUrl || newUrl !== String(bell.boundUrl || '')) {
+              stopBellClip({
+                restoreOriginal: true,
+                feedback: newUrl ? '铃声已更新，可重新轻触铃铛' : '铃声轻响 · 绑定的音乐已移除'
+              });
+            }
+          }
+        });
+      }
+    } catch (eBind) { }
     if (typeof setTimeout === 'function') {
       try {
         setTimeout(function () { loadPublicTracks(true); }, 350);
