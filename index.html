@@ -5933,6 +5933,7 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
   var audio = null, el = {}, customUrl = null, customName = '';
   var dragging = false, wantPlay = false, resumed = false;
   var volume = 0.65, loop = true;
+  var cloudActive = null, cloudTracks = [], cloudError = null; /* [P13] 云端公共音乐库 / 当前播放 */
 
   function $(id) { return document.getElementById(id); }
   function toast(msg, ms) {
@@ -6107,12 +6108,52 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
       var CM = window.CLOUDMEDIA;
       if (CM && CM.canUse && CM.canUse()) {
         CM.uploadMusic({ blob: file, name: file.name, mime: file.type }).then(function (cr) {
-          if (cr && cr.ok) toast('歌曲已同步到云端', 2200);
+          if (cr && cr.ok) toast('歌曲已同步到云端音乐库（管理员可在后台设为当前播放）', 3000);
+          else if (cr && cr.error) toast('云端同步失败：' + (cr.error.message || cr.error.code || '请检查权限'), 3600);
         });
       }
     } catch (e) { }
     return true;
   }
+
+  /* [P13] 云端公共音乐库：以 music_tracks.is_active 为准；有 active 曲目时覆盖本机缓存，
+   * 没有 active 时保持本机默认/自定义，不使用任何演示音频。 */
+  function trackName(track) {
+    return String((track && (track.file_name || track.name)) || '云端歌曲').replace(/\.[a-z0-9]+$/i, '');
+  }
+  MUSIC.refreshCloud = function (opts) {
+    var SB = window.SUPACLOUD || {};
+    if (!(SB.mode === 'cloud' && SB.client && typeof SB.client.from === 'function')) {
+      return Promise.resolve({ ok: false, skipped: true });
+    }
+    var c = SB.client;
+    return Promise.resolve(c.from('music_tracks').select('id,owner_id,storage_path,file_name,mime,is_active,created_at')
+      .order('created_at', { ascending: false })).then(function (r) {
+      if (!r || r.error) { cloudError = (r && r.error) || new Error('读取云端音乐失败'); return { ok: false, error: cloudError }; }
+      var rows = r.data || [];
+      rows.forEach(function (row) {
+        try {
+          var p = c.storage.from('music').getPublicUrl(row.storage_path);
+          row.publicUrl = p && p.data && p.data.publicUrl;
+        } catch (e) { row.publicUrl = ''; }
+      });
+      cloudTracks = rows;
+      cloudError = null;
+      var active = rows.filter(function (x) { return x.is_active; })[0] || null;
+      cloudActive = active;
+      if (active && active.publicUrl && audio) {
+        var name = trackName(active);
+        var cur = audio.src || '';
+        if (cur.indexOf(active.publicUrl) < 0) {
+          applySrc(active.publicUrl, name, opts && opts.keepPlaying ? true : false);
+        } else {
+          customName = name;
+          setName(name);
+        }
+      }
+      return { ok: true, rows: rows, active: active };
+    }).catch(function (e) { cloudError = e; return { ok: false, error: e }; });
+  };
 
   /* ---------------- 对外 API ---------------- */
   MUSIC.play = play;
@@ -6131,7 +6172,10 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
       currentTime: audio ? +audio.currentTime.toFixed(2) : 0,
       duration: audio && isFinite(audio.duration) ? +audio.duration.toFixed(2) : 0,
       volume: volume, loop: loop, wantPlay: wantPlay,
-      custom: !!customUrl, readyState: audio ? audio.readyState : 0
+      custom: !!customUrl, readyState: audio ? audio.readyState : 0,
+      cloudActiveId: cloudActive ? cloudActive.id : null,
+      cloudTrackCount: cloudTracks.length,
+      cloudError: cloudError ? (cloudError.message || String(cloudError)) : null
     };
   };
 
@@ -6201,10 +6245,16 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
     var rs = $('btn-music-reset');
     if (rs) rs.onclick = function () { useDefault(); };
 
-    /* 刷新后恢复自定义歌曲（不自动播，等首次交互再续播，符合浏览器自动播放策略） */
+    /* 刷新后恢复自定义歌曲（不自动播，等首次交互再续播，符合浏览器自动播放策略）
+     * [P13] 云端 active 曲目优先：若云端已返回 active 曲目，则直接使用云端曲目。 */
     loadTrack(function (rec) {
+      if (cloudActive && cloudActive.publicUrl) {
+        applySrc(cloudActive.publicUrl, trackName(cloudActive), false);
+        return;
+      }
       if (rec && rec.blob) applySrc(URL.createObjectURL(rec.blob), (rec.name || '自定义歌曲').replace(/\.[a-z0-9]+$/i, ''), false);
     });
+    try { MUSIC.refreshCloud({ keepPlaying: false }); } catch (e0) { }
 
     var resume = function () {
       if (resumed) return;
@@ -7541,6 +7591,9 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
       if (CM && CM.enable) CM.enable(!!allow);
       /* 大厅照片公开可读：无论是否登录都同步云端 20 槽（未登录/未审核只能浏览） */
       if (SB.mode === 'cloud' && window.PHOTOS && window.PHOTOS.refreshCloud) window.PHOTOS.refreshCloud();
+      /* [P13] 水晶球照片 / 铃铛音乐独立绑定（公开只读）与云端公共音乐库 */
+      if (SB.mode === 'cloud' && window.CONTENTBINDINGS && window.CONTENTBINDINGS.refreshAll) window.CONTENTBINDINGS.refreshAll();
+      if (SB.mode === 'cloud' && window.MUSIC && window.MUSIC.refreshCloud) window.MUSIC.refreshCloud({ keepPlaying: false });
     } catch (e4) { }
   }
 
@@ -8995,10 +9048,86 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
         mime: rec.blob.type || rec.mime || null,
         is_active: false
       }).then(function (ins) {
-        if (ins && ins.error) return { ok: false, error: ins.error, path: path };
+        if (ins && ins.error) {
+          /* [P13] 插入失败时清理刚上传的 Storage 对象，避免孤立文件 */
+          return c.storage.from(CM.BUCKETS.music).remove([path]).then(
+            function () { return { ok: false, error: ins.error, path: path }; },
+            function () { return { ok: false, error: ins.error, path: path }; }
+          );
+        }
         var pub = c.storage.from(CM.BUCKETS.music).getPublicUrl(path);
-        return { ok: true, path: path, publicUrl: pub && pub.data && pub.data.publicUrl, error: null };
+        var inserted = Array.isArray(ins && ins.data) ? ins.data[0] : (ins && ins.data);
+        return {
+          ok: true, path: path, publicUrl: pub && pub.data && pub.data.publicUrl,
+          id: (inserted && inserted.id) || '', row: inserted || null, error: null
+        };
       });
+    }).catch(function (e) { return { ok: false, error: e }; });
+  };
+
+  /* [P13] 列出公共音乐库（RLS: music_select using true；公开只读，游客也能读取当前播放曲目） */
+  CM.listHallMusic = function () {
+    if (!(SB().mode === 'cloud' && client())) {
+      return Promise.resolve({ ok: false, skipped: true, rows: [], error: fail('NOT_ENABLED') });
+    }
+    var c = client();
+    return c.from('music_tracks').select('id,owner_id,storage_path,file_name,mime,is_active,created_at')
+      .order('created_at', { ascending: false }).then(function (r) {
+        if (r && r.error) return { ok: false, rows: [], error: r.error };
+        var rows = (r && r.data) || [];
+        rows.forEach(function (row) {
+          var p = c.storage.from(CM.BUCKETS.music).getPublicUrl(row.storage_path);
+          row.publicUrl = p && p.data && p.data.publicUrl;
+        });
+        var active = rows.filter(function (x) { return x.is_active; })[0] || null;
+        return { ok: true, rows: rows, active: active, error: null };
+      }).catch(function (e) { return { ok: false, rows: [], error: e }; });
+  };
+
+  /* [P13] 管理员可删除任意曲目；普通用户只能删除自己的曲目；同步清理 Storage 对象 */
+  CM.removeMusicTrack = function (id) {
+    if (!CM.canUse()) return Promise.resolve({ ok: false, skipped: true, error: fail('NOT_ENABLED') });
+    if (!id) return Promise.resolve({ ok: false, error: fail('BAD_ID', '缺少曲目 ID') });
+    var c = client();
+    var admin = isAdmin();
+    var q = c.from('music_tracks').select('id,owner_id,storage_path').eq('id', id);
+    if (!admin) q = q.eq('owner_id', uid());
+    return q.maybeSingle().then(function (r) {
+      if (r && r.error) return { ok: false, error: r.error };
+      var row = r && r.data;
+      if (!row) return { ok: false, error: fail('NOT_FOUND', '云端无该曲目记录或无权删除') };
+      return c.from('music_tracks').delete().eq('id', row.id).then(function (d) {
+        if (d && d.error) return { ok: false, error: d.error };
+        var deleted = Array.isArray(d && d.data) ? d.data.length : -1;
+        if (deleted === 0) return { ok: false, error: fail('DELETE_BLOCKED', '数据库未删除该曲目（权限不足）') };
+        if (!row.storage_path) return { ok: true, removed: [], row: row, storageError: null };
+        return c.storage.from(CM.BUCKETS.music).remove([row.storage_path]).then(function (rm) {
+          return { ok: true, removed: [row.storage_path], row: row, storageError: (rm && rm.error) || null };
+        });
+      });
+    }).catch(function (e) { return { ok: false, error: e }; });
+  };
+
+  /* [P13] 管理员切换全场当前播放曲目（复用既有 SECURITY DEFINER RPC set_active_track） */
+  CM.setActiveTrack = function (id) {
+    if (!CM.canUse()) return Promise.resolve({ ok: false, skipped: true, error: fail('NOT_ENABLED') });
+    if (!id) return Promise.resolve({ ok: false, error: fail('BAD_ID', '缺少曲目 ID') });
+    var c = client();
+    if (typeof c.rpc !== 'function') return Promise.resolve({ ok: false, error: fail('NO_RPC', '当前客户端不支持 RPC') });
+    return c.rpc('set_active_track', { p_track: id }).then(function (r) {
+      if (r && r.error) return { ok: false, error: r.error };
+      return { ok: true, data: r && r.data, error: null };
+    }).catch(function (e) { return { ok: false, error: e }; });
+  };
+
+  /* [P13] 管理员恢复默认播放歌曲（清除 music_tracks.is_active，P13 SQL 提供函数） */
+  CM.clearActiveTrack = function () {
+    if (!CM.canUse()) return Promise.resolve({ ok: false, skipped: true, error: fail('NOT_ENABLED') });
+    var c = client();
+    if (typeof c.rpc !== 'function') return Promise.resolve({ ok: false, error: fail('NO_RPC', '当前客户端不支持 RPC') });
+    return c.rpc('admin_clear_active_track', {}).then(function (r) {
+      if (r && r.error) return { ok: false, error: r.error };
+      return { ok: true, data: r && r.data, error: null };
     }).catch(function (e) { return { ok: false, error: e }; });
   };
 
@@ -9041,6 +9170,327 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
   window.CLOUDMEDIA = CM;
 })();
 
+/* ===== src/content-bindings.js ===== */
+/* ============================================================================
+ * content-bindings.js — v18.0 P13 统一内容绑定层（水晶球照片 / 铃铛音乐）
+ *
+ * 数据表：public.content_bindings（需先执行 supabase/P13_CONTENT_BINDINGS_SQL.sql）
+ *   - object_type: 'crystal_ball' | 'bell'（'gift' 预留，礼物盒继续使用 public.photos）
+ *   - object_no  : 1..6（与圣诞树上的挂饰编号一一对应，不使用数组下标作为永久 ID）
+ *   - content_type / bucket: crystal_ball -> photo/photos；bell -> music/music
+ *   - storage_path: <uid>/<prefix>-<no>-<timestamp>.<ext>（与既有 Storage 策略兼容）
+ *
+ * 权限边界：
+ *   - 读取：public 只读（RLS content_bindings_select using true），游客也能看到已绑定内容。
+ *   - 写入/替换/删除：必须 CLOUDMEDIA.canUse()（cloud + approved + enabled），
+ *     如普通用户只能操作自己的绑定；admin / super_admin 可替换/删除任意编号绑定；
+ *     最终以数据库 RLS + Storage 策略为准。
+ *   - 不提供任何 MOCK 假照片 / 假音频回退；空编号就是「未配置」。
+ * ========================================================================== */
+(function () {
+  'use strict';
+
+  var CB = window.CONTENTBINDINGS = window.CONTENTBINDINGS || {};
+  CB.version = 'P13';
+  CB.MAX_NO = 6;
+  CB.KINDS = {
+    crystal_ball: { objectType: 'crystal_ball', contentType: 'photo', bucket: 'photos', prefix: 'cball', label: '水晶球', maxNo: 6 },
+    bell: { objectType: 'bell', contentType: 'music', bucket: 'music', prefix: 'bell', label: '铃铛', maxNo: 6 }
+  };
+  CB.lastError = null;
+
+  var cache = { crystal_ball: {}, bell: {} };
+  var loaded = { crystal_ball: false, bell: false };
+  var errors = { crystal_ball: null, bell: null };
+  var listeners = [];
+
+  function SB() { return window.SUPACLOUD || {}; }
+  function CM() { return window.CLOUDMEDIA || {}; }
+  function client() { return SB().client || null; }
+  function uid() { return (SB().user && SB().user.id) || null; }
+  function isAdmin() { return !!(SB().isAdmin && SB().isAdmin()); }
+  function canUse() { return !!(CM().canUse && CM().canUse()); }
+  function publicReadable() {
+    var c = client();
+    return SB().mode === 'cloud' && !!c && typeof c.from === 'function';
+  }
+  function extOf(name) {
+    var m = /\.([a-z0-9]+)$/i.exec(String(name || ''));
+    return m ? m[1].toLowerCase() : '';
+  }
+  function fail(code, message) {
+    CB.lastError = { code: code, message: message || code };
+    return CB.lastError;
+  }
+
+  /* 统一错误归一化：明确区分「未执行 P13 SQL」与「RLS/权限拒绝」 */
+  function normError(e) {
+    if (!e) return fail('ERROR', '未知错误');
+    if (e.code === 'SCHEMA_MISSING' || e.code === 'SLOT_OCCUPIED' || e.code === 'UPDATE_BLOCKED' ||
+        e.code === 'DELETE_BLOCKED' || e.code === 'NOT_FOUND' || e.code === 'NOT_ENABLED' || e.code === 'BAD_NO') return e;
+    var msg = e.message || (e.error && e.error.message) || (typeof e === 'string' ? e : '');
+    var code = String(e.code || (e.error && e.error.code) || '');
+    if (/42P01|PGRST205/i.test(code) || /content_bindings/i.test(msg) &&
+        /(does not exist|schema cache|Could not find the table|could not find the table)/i.test(msg)) {
+      return fail('SCHEMA_MISSING', '云端数据库尚未执行 P13_CONTENT_BINDINGS_SQL.sql（public.content_bindings 不存在），请管理员先在 Supabase SQL Editor 执行该文件');
+    }
+    if (/row-level security|permission denied|not authorized|42501|new row violates|violates row-level/i.test(msg)) {
+      return fail('RLS_DENIED', '权限不足或被云端安全策略拒绝：普通用户只能管理自己的内容；管理员 / 超级管理员需已通过审核');
+    }
+    return fail(code || 'ERROR', msg || '未知错误');
+  }
+
+  function publicUrl(c, bucket, path) {
+    if (!c || !path) return '';
+    try {
+      var pub = c.storage.from(bucket).getPublicUrl(path);
+      return (pub && pub.data && pub.data.publicUrl) || '';
+    } catch (e) { return ''; }
+  }
+
+  function normalizeRow(row) {
+    if (!row || !CB.KINDS[row.object_type] || !row.object_no) return null;
+    var n = Number(row.object_no);
+    if (!(n >= 1 && n <= CB.MAX_NO)) return null;
+    var def = CB.KINDS[row.object_type];
+    var c = client();
+    return {
+      id: row.id || '',
+      object_type: row.object_type,
+      object_no: n,
+      content_type: row.content_type || def.contentType,
+      bucket: row.bucket || def.bucket,
+      storage_path: row.storage_path || '',
+      file_name: row.file_name || '',
+      mime: row.mime || '',
+      width: row.width || null,
+      height: row.height || null,
+      owner_id: row.owner_id || '',
+      created_at: row.created_at || '',
+      updated_at: row.updated_at || row.created_at || '',
+      publicUrl: row.publicUrl || publicUrl(c, row.bucket || def.bucket, row.storage_path || '')
+    };
+  }
+
+  function notify(kind) {
+    listeners.slice().forEach(function (fn) {
+      try { fn(kind, CB); } catch (e) { }
+    });
+  }
+
+  function objectPath(def, no, name) {
+    var u = uid();
+    var ext = extOf(name) || (def.bucket === 'photos' ? 'jpg' : 'mp3');
+    var base = String(name || 'file').replace(/\.[a-z0-9]+$/i, '').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 40) || 'file';
+    return u + '/' + def.prefix + '-' + no + '-' + base + '-' + Date.now() + '.' + ext;
+  }
+
+  function cleanupObject(c, bucket, path) {
+    if (!c || !path) return Promise.resolve({ error: null });
+    try {
+      return c.storage.from(bucket).remove([path]).then(function (r) { return { error: (r && r.error) || null }; },
+        function (e) { return { error: e }; });
+    } catch (e) { return Promise.resolve({ error: e }); }
+  }
+
+  /* ---------------- 读取（公开只读） ---------------- */
+  CB.refresh = function (kind) {
+    if (!CB.KINDS[kind]) return Promise.resolve({ ok: false, rows: [], error: fail('BAD_KIND', '未知对象类型') });
+    if (!publicReadable()) {
+      errors[kind] = null;
+      return Promise.resolve({ ok: false, skipped: true, rows: [], error: fail('NOT_CLOUD', '当前不在云端模式') });
+    }
+    var c = client();
+    var q;
+    try {
+      q = c.from('content_bindings')
+        .select('id,object_type,object_no,content_type,bucket,storage_path,file_name,mime,width,height,owner_id,created_at,updated_at')
+        .eq('object_type', kind)
+        .order('object_no', { ascending: true });
+    } catch (e) {
+      errors[kind] = normError(e); loaded[kind] = false; cache[kind] = {};
+      notify(kind);
+      return Promise.resolve({ ok: false, rows: [], error: errors[kind] });
+    }
+    return Promise.resolve(q).then(function (r) {
+      if (!r || r.error) {
+        var ne = normError(r && r.error);
+        errors[kind] = ne; loaded[kind] = false; cache[kind] = {};
+        notify(kind);
+        return { ok: false, rows: [], error: ne };
+      }
+      var map = {}, arr = [];
+      (r.data || []).forEach(function (row) {
+        var n = normalizeRow(row);
+        if (!n) return;
+        map[n.object_no] = n;
+        arr.push(n);
+      });
+      arr.sort(function (a, b) { return a.object_no - b.object_no; });
+      cache[kind] = map;
+      loaded[kind] = true;
+      errors[kind] = null;
+      notify(kind);
+      return { ok: true, rows: arr, error: null };
+    }).catch(function (e) {
+      var ne = normError(e);
+      errors[kind] = ne; loaded[kind] = false; cache[kind] = {};
+      notify(kind);
+      return { ok: false, rows: [], error: ne };
+    });
+  };
+
+  CB.refreshAll = function () {
+    return Promise.all([CB.refresh('crystal_ball'), CB.refresh('bell')]);
+  };
+
+  CB.get = function (kind, no) {
+    var map = cache[kind];
+    if (!map) return null;
+    return map[Number(no)] || null;
+  };
+  CB.list = function (kind) {
+    var map = cache[kind] || {}, arr = [];
+    Object.keys(map).forEach(function (k) { arr.push(map[k]); });
+    arr.sort(function (a, b) { return a.object_no - b.object_no; });
+    return arr;
+  };
+  CB.status = function (kind) {
+    return { loaded: !!loaded[kind], error: errors[kind] || null, count: CB.list(kind).length };
+  };
+  CB.onChange = function (fn) {
+    if (typeof fn !== 'function') return function () { };
+    listeners.push(fn);
+    return function () {
+      var i = listeners.indexOf(fn);
+      if (i >= 0) listeners.splice(i, 1);
+    };
+  };
+  CB.formatError = normError;
+
+  /* ---------------- 上传 / 替换 ---------------- */
+  CB.upload = function (kind, no, file) {
+    var def = CB.KINDS[kind];
+    if (!def) return Promise.resolve({ ok: false, error: fail('BAD_KIND', '未知对象类型') });
+    var n = Number(no);
+    if (!(n >= 1 && n <= CB.MAX_NO)) return Promise.resolve({ ok: false, error: fail('BAD_NO', def.label + '编号必须为 1..' + CB.MAX_NO) });
+    if (!canUse()) return Promise.resolve({ ok: false, skipped: true, error: fail('NOT_ENABLED', '云端未启用或无权限（需已通过审核）') });
+    if (!file || !file.blob) return Promise.resolve({ ok: false, error: fail('NO_BLOB', '未选择文件') });
+
+    var c = client();
+    var admin = isAdmin();
+    var mime = file.mime || file.blob.type || (def.bucket === 'photos' ? 'image/jpeg' : 'audio/mpeg');
+    var path = objectPath(def, n, file.name || (def.prefix + '-' + n));
+    return c.storage.from(def.bucket).upload(path, file.blob, { contentType: mime, upsert: false }).then(function (up) {
+      if (up && up.error) return { ok: false, error: normError(up.error) };
+      return Promise.resolve(c.from('content_bindings')
+        .select('id,owner_id,storage_path,created_at')
+        .eq('object_type', kind)
+        .eq('object_no', n)
+        .maybeSingle()).then(function (q) {
+        if (q && q.error) {
+          return cleanupObject(c, def.bucket, path).then(function () { return { ok: false, error: normError(q.error), path: path }; });
+        }
+        var existing = q && q.data;
+        var fields = {
+          object_type: kind,
+          object_no: n,
+          content_type: def.contentType,
+          bucket: def.bucket,
+          storage_path: path,
+          file_name: file.name || null,
+          mime: mime,
+          width: def.bucket === 'photos' ? (file.w || file.width || null) : null,
+          height: def.bucket === 'photos' ? (file.h || file.height || null) : null,
+          owner_id: uid()
+        };
+        if (!existing) {
+          return Promise.resolve(c.from('content_bindings').insert(fields)).then(function (ins) {
+            if (ins && ins.error) {
+              return cleanupObject(c, def.bucket, path).then(function () { return { ok: false, error: normError(ins.error), path: path }; });
+            }
+            var saved = normalizeRow(Object.assign({}, fields, {
+              id: (Array.isArray(ins && ins.data) && ins.data[0] && ins.data[0].id) || '',
+              created_at: new Date().toISOString(), updated_at: new Date().toISOString()
+            }));
+            cache[kind][n] = saved;
+            notify(kind);
+            return { ok: true, path: path, publicUrl: saved.publicUrl, slot: n, object_no: n, kind: kind, replaced: false, row: saved, error: null };
+          });
+        }
+        if (existing.owner_id !== uid() && !admin) {
+          return cleanupObject(c, def.bucket, path).then(function () {
+            return { ok: false, error: fail('SLOT_OCCUPIED', def.label + ' ' + n + ' 已绑定其他成员的内容'), slot: n };
+          });
+        }
+        var oldPath = existing.storage_path;
+        return Promise.resolve(c.from('content_bindings').update(fields).eq('id', existing.id)).then(function (upd) {
+          if (upd && upd.error) {
+            return cleanupObject(c, def.bucket, path).then(function () { return { ok: false, error: normError(upd.error), path: path }; });
+          }
+          var rows = Array.isArray(upd && upd.data) ? upd.data : [];
+          if (!rows.length) {
+            return cleanupObject(c, def.bucket, path).then(function () {
+              return { ok: false, error: fail('UPDATE_BLOCKED', '数据库拒绝了更新（权限不足或记录已变化）'), path: path };
+            });
+          }
+          return cleanupObject(c, def.bucket, oldPath).then(function (rm) {
+            var saved = normalizeRow(Object.assign({}, fields, {
+              id: existing.id, created_at: existing.created_at || new Date().toISOString(), updated_at: new Date().toISOString()
+            }));
+            cache[kind][n] = saved;
+            notify(kind);
+            return {
+              ok: true, path: path, publicUrl: saved.publicUrl, slot: n, object_no: n, kind: kind,
+              replaced: true, row: saved, error: null,
+              storageError: (rm && rm.error) ? normError(rm.error) : null
+            };
+          });
+        });
+      });
+    }).catch(function (e) { return { ok: false, error: normError(e) }; });
+  };
+
+  /* ---------------- 删除（数据库记录 + Storage 对象） ---------------- */
+  CB.remove = function (kind, no) {
+    var def = CB.KINDS[kind];
+    if (!def) return Promise.resolve({ ok: false, error: fail('BAD_KIND', '未知对象类型') });
+    var n = Number(no);
+    if (!(n >= 1 && n <= CB.MAX_NO)) return Promise.resolve({ ok: false, error: fail('BAD_NO', def.label + '编号必须为 1..' + CB.MAX_NO) });
+    if (!canUse()) return Promise.resolve({ ok: false, skipped: true, error: fail('NOT_ENABLED', '云端未启用或无权限（需已通过审核）') });
+    var c = client();
+    var admin = isAdmin();
+    var q = c.from('content_bindings').select('id,owner_id,storage_path').eq('object_type', kind).eq('object_no', n);
+    if (!admin) q = q.eq('owner_id', uid());
+    return Promise.resolve(q.maybeSingle()).then(function (r) {
+      if (r && r.error) return { ok: false, error: normError(r.error) };
+      var row = r && r.data;
+      if (!row) return { ok: false, error: fail('NOT_FOUND', '云端无该绑定记录或无权删除') };
+      return Promise.resolve(c.from('content_bindings').delete().eq('id', row.id)).then(function (d) {
+        if (d && d.error) return { ok: false, error: normError(d.error) };
+        var deleted = Array.isArray(d && d.data) ? d.data.length : -1;
+        if (deleted === 0) return { ok: false, error: fail('DELETE_BLOCKED', '数据库未删除该绑定（权限不足）') };
+        delete cache[kind][n];
+        notify(kind);
+        if (!row.storage_path) return { ok: true, removed: [], row: row, storageError: null };
+        return cleanupObject(c, def.bucket, row.storage_path).then(function (rm) {
+          return { ok: true, removed: [row.storage_path], row: row, storageError: (rm && rm.error) ? normError(rm.error) : null };
+        });
+      });
+    }).catch(function (e) { return { ok: false, error: normError(e) }; });
+  };
+
+  CB.diag = function () {
+    return {
+      version: CB.version, maxNo: CB.MAX_NO,
+      cloudMode: SB().mode || '', canUse: canUse(), admin: isAdmin(),
+      status: { crystal_ball: CB.status('crystal_ball'), bell: CB.status('bell') },
+      lastError: CB.lastError
+    };
+  };
+
+  window.CONTENTBINDINGS = CB;
+})();
 /* ===== src/admin-rpc.js ===== */
 /* ============================================================================
  * admin-rpc.js — v18.0 管理员真实 RPC transport（P4-B / B-6）
@@ -9824,6 +10274,7 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
   var EX = window.XMASADMIN_EXTRA = window.XMASADMIN_EXTRA || {};
   EX.version = 'A5-A8 / MOCK';
   EX.versionP7F = 'P7-F / MOCK';
+  EX.versionP13 = 'P13 / REAL CLOUD';
   EX.mode = 'mock';
   EX.realWritesEnabled = false;
 
@@ -10007,6 +10458,43 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
     return uid;
   }
 
+  /* ---------------- [P13] 水晶球照片 / 铃铛音乐 / 公共音乐库 真实云端能力 ---------------- */
+  function CBmod() { return window.CONTENTBINDINGS || null; }
+  function realMusicMode() {
+    var CB = CBmod();
+    var CM = window.CLOUDMEDIA || {};
+    return cloudMode() && viewerInfo().ok && !!(CM.canUse && CM.canUse()) && !!(CB && typeof CB.list === 'function' && typeof CB.refresh === 'function');
+  }
+  function bindingErrText(e) {
+    if (!e) return '未知错误';
+    if (e.code === 'SCHEMA_MISSING') return e.message || '云端数据库尚未执行 P13_CONTENT_BINDINGS_SQL.sql';
+    if (e.code === 'SLOT_OCCUPIED') return e.message || '该对象已绑定其他成员的内容';
+    if (e.code === 'RLS_DENIED') return e.message || '权限不足或被 RLS 拒绝';
+    if (e.code === 'NOT_ENABLED') return '云端媒体未启用或无权限（需已通过审核）';
+    if (e.code === 'NOT_FOUND') return '云端无该记录或无权操作';
+    if (e.code === 'DELETE_BLOCKED' || e.code === 'UPDATE_BLOCKED') return '数据库拒绝了变更（权限不足）';
+    if (/row-level security|permission denied|not authorized|42501|PGRST205|42P01/i.test(e.message || String(e))) {
+      return '权限不足或云端资源未就绪：请确认已执行 P13 SQL，且当前账号为已通过审核的管理员';
+    }
+    return e.message || e.error && e.error.message || String(e);
+  }
+  function realMusicErrText(e) {
+    var m = (e && (e.message || e.error && e.error.message)) || String(e || '');
+    if (/row-level security|permission denied|not authorized|42501/i.test(m)) return '权限不足或被 RLS 拒绝（仅已通过审核的管理员 / 超级管理员可管理）';
+    if (/admin_clear_active_track|PGRST202|Could not find the function/i.test(m)) return '数据库尚未执行 P13 SQL（缺少 admin_clear_active_track 函数）';
+    if (/set_active_track|PGRST202/i.test(m) && /function|schema cache/i.test(m)) return '云端缺少 set_active_track 函数（请核对 schema.sql）';
+    return m || '未知错误';
+  }
+  function stopMusicPreview() {
+    var a = state.musicPreviewAudio;
+    state.musicPreviewAudio = null;
+    state.musicPreviewId = null;
+    if (a) { try { a.pause(); } catch (e) { } }
+  }
+  function refreshMusicPlayer() {
+    try { if (window.MUSIC && window.MUSIC.refreshCloud) window.MUSIC.refreshCloud({ keepPlaying: false }); } catch (e) { }
+  }
+
   function initialPlayback() {
     var active = MOCK_MUSIC.filter(function (m) { return m.is_active; })[0] || null;
     return {
@@ -10107,6 +10595,9 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
     active: null,
     photoPage: 1, photoSize: 6, photoPreview: null, photoStatus: '', photoError: '',
     realPhotos: [], realPhotosLoaded: false, realPhotosLoading: false, realPhotoReq: 0, realBusy: false,
+    crystalPhotos: [], crystalLoaded: false, crystalStatus: '', crystalError: false, crystalPreview: null, crystalBusy: false,
+    realMusic: [], realMusicLoaded: false, realMusicLoading: false, realMusicReq: 0, realMusicBusy: false,
+    bellCloudError: null, trackCloudError: null, musicPreviewId: null, musicPreviewAudio: null,
     musicPage: 1, musicSize: 6, musicStatus: '', musicError: '',
     logPage: 1, logSize: 8, logKeyword: '', logAction: 'all',
     settingsStatus: '', settingsError: '',
@@ -10172,11 +10663,15 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
     state.realPhotosLoading = true;
     if (!silent) {
       state.photoError = false;
-      state.photoStatus = '正在从云端读取大厅照片…';
+      state.photoStatus = '正在从云端读取大厅照片与水晶球照片…';
       render();
     }
-    CM.listHallPhotos().then(function (r) {
+    var CB = CBmod();
+    var pGift = CM.listHallPhotos();
+    var pCrystal = (CB && CB.refresh) ? CB.refresh('crystal_ball') : Promise.resolve({ ok: false, skipped: true, rows: [], error: null });
+    Promise.all([pGift, pCrystal]).then(function (res) {
       if (seq !== state.realPhotoReq) return;
+      var r = res[0], cr = res[1] || {};
       state.realPhotosLoading = false;
       if (!r || !r.ok) {
         state.photoError = true;
@@ -10189,12 +10684,23 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
           state.photoStatus = '已从云端加载 ' + state.realPhotos.length + ' 张大厅照片';
         }
       }
+      state.crystalPhotos = (CB && CB.list) ? CB.list('crystal_ball') : ((cr && cr.rows) || []);
+      state.crystalLoaded = true;
+      if (cr && cr.error) {
+        state.crystalError = true;
+        state.crystalStatus = '读取水晶球照片失败：' + bindingErrText(cr.error);
+      } else {
+        state.crystalError = false;
+        state.crystalStatus = '已从云端加载水晶球照片：' + state.crystalPhotos.length + ' / 6';
+      }
       if (state.active === 'photos') render();
     }).catch(function (e) {
       if (seq !== state.realPhotoReq) return;
       state.realPhotosLoading = false;
       state.photoError = true;
       state.photoStatus = '读取真实大厅照片失败：' + photoErrText(e);
+      state.crystalError = true;
+      state.crystalStatus = '读取水晶球照片失败：' + bindingErrText(e);
       if (state.active === 'photos') render();
     });
   }
@@ -10319,6 +10825,145 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
     if (inp.click) inp.click();
   }
 
+  /* ---------------- [P13] 水晶球照片（1..6）：独立编号上传 / 替换 / 删除 / 预览 ---------------- */
+  function crystalRow(no) {
+    var list = state.crystalPhotos || [];
+    for (var i = 0; i < list.length; i++) {
+      if (Number(list[i].object_no) === Number(no)) return list[i];
+    }
+    return null;
+  }
+  function uploadCrystalPhoto(file, no) {
+    var CB = CBmod(), CM = window.CLOUDMEDIA || {};
+    if (!realPhotoMode() || !CB || !CB.upload) {
+      state.crystalError = true;
+      state.crystalStatus = '无权限或云端媒体未启用：仅已通过审核的管理员 / 超级管理员可上传水晶球照片';
+      render();
+      return;
+    }
+    if (state.crystalBusy) return;
+    state.crystalBusy = true;
+    state.crystalError = false;
+    state.crystalStatus = '正在压缩并上传水晶球 ' + no + ' 的照片…';
+    render();
+    var job;
+    if (CM.preparePhoto) {
+      job = CM.preparePhoto(file).then(function (prep) {
+        return CB.upload('crystal_ball', no, {
+          blob: prep.blob, name: file.name || prep.name, mime: prep.blob.type || file.type,
+          w: prep.w, h: prep.h
+        });
+      });
+    } else {
+      job = CB.upload('crystal_ball', no, { blob: file, name: file.name, mime: file.type });
+    }
+    job.then(function (r) {
+      state.crystalBusy = false;
+      if (!r || !r.ok) {
+        state.crystalError = true;
+        state.crystalStatus = '水晶球 ' + no + ' 上传失败：' + bindingErrText(r && r.error);
+        render();
+        return;
+      }
+      state.crystalError = !!r.storageError;
+      state.crystalStatus = '水晶球 ' + no + ' 已保存到云端（content_bindings + Storage）' +
+        (r.replaced ? '，已替换旧照片' : '') +
+        (r.storageError ? '；旧文件清理失败：' + bindingErrText(r.storageError) : '');
+      if (window.PHOTOS && window.PHOTOS.toast) { try { window.PHOTOS.toast('水晶球 ' + no + ' 照片已更新', 1800); } catch (e0) { } }
+      loadRealPhotos(true);
+    }).catch(function (e) {
+      state.crystalBusy = false;
+      state.crystalError = true;
+      state.crystalStatus = '水晶球 ' + no + ' 上传失败：' + bindingErrText(e);
+      render();
+    });
+  }
+  function deleteCrystalPhoto(no) {
+    var CB = CBmod();
+    if (!realPhotoMode() || !CB || !CB.remove) {
+      state.crystalError = true;
+      state.crystalStatus = '无权限：仅已通过审核的管理员 / 超级管理员可删除水晶球照片';
+      render();
+      return;
+    }
+    if (state.crystalBusy) return;
+    state.crystalBusy = true;
+    state.crystalError = false;
+    state.crystalStatus = '正在删除水晶球 ' + no + ' 的照片…';
+    render();
+    CB.remove('crystal_ball', no).then(function (r) {
+      state.crystalBusy = false;
+      state.crystalPreview = null;
+      if (!r || !r.ok) {
+        state.crystalError = true;
+        state.crystalStatus = '水晶球 ' + no + ' 删除失败：' + bindingErrText(r && r.error);
+        render();
+        return;
+      }
+      state.crystalPhotos = (state.crystalPhotos || []).filter(function (x) { return Number(x.object_no) !== Number(no); });
+      state.crystalError = !!r.storageError;
+      state.crystalStatus = r.storageError
+        ? '数据库绑定已删除，但 Storage 文件清理失败：' + bindingErrText(r.storageError)
+        : '已删除水晶球 ' + no + ' 的照片（数据库 + Storage）';
+      loadRealPhotos(true);
+    }).catch(function (e) {
+      state.crystalBusy = false;
+      state.crystalError = true;
+      state.crystalStatus = '水晶球 ' + no + ' 删除失败：' + bindingErrText(e);
+      render();
+    });
+  }
+  function pickCrystalFile(no) {
+    if (!realPhotoMode()) {
+      state.crystalError = true;
+      state.crystalStatus = '无权限：仅已通过审核的管理员 / 超级管理员可管理水晶球照片';
+      render();
+      return;
+    }
+    if (state.crystalBusy) { state.crystalStatus = '正在处理上一张照片，请稍候…'; render(); return; }
+    if (typeof document.createElement !== 'function') return;
+    var inp = document.createElement('input');
+    inp.type = 'file';
+    inp.accept = LIMITS.photoMimes.join(',');
+    inp.onchange = function () {
+      var file = inp.files && inp.files[0];
+      if (!file) return;
+      var v = validateRealPhotoFile(file);
+      if (!v.ok) { state.crystalError = true; state.crystalStatus = '校验失败：' + v.error; render(); return; }
+      uploadCrystalPhoto(file, Number(no));
+    };
+    if (inp.click) inp.click();
+  }
+
+  function renderCrystalSection() {
+    var CB = CBmod();
+    var maxNo = (CB && CB.MAX_NO) || 6;
+    var busy = state.crystalBusy || state.realPhotosLoading;
+    var cards = '';
+    for (var i = 1; i <= maxNo; i++) {
+      var row = crystalRow(i);
+      var thumb = row && row.publicUrl
+        ? '<img class="xe-thumb" style="padding:0;object-fit:cover;background:#f4e6ee" src="' + esc(row.publicUrl) + '" alt="水晶球 ' + i + ' 照片" />'
+        : '<div class="xe-thumb" style="background:#8B5E83">球' + i + '</div>';
+      cards += '<div class="xe-row" data-crystal-card="' + i + '">' + thumb +
+        '<div class="xe-meta"><b>水晶球 ' + i + ' ' + (row ? '<span class="xe-tag ok">已配置</span>' : '<span class="xe-tag">未配置</span>') + '</b>' +
+        '<span>' + (row
+          ? esc(row.file_name || ('crystal-' + i)) + ' · ' + esc((row.width || '—') + '×' + (row.height || '—')) + ' · 上传者 ' + esc(ownerLabel(row.owner_id))
+          : '尚无云端照片；前台点击该水晶球保持原有装饰效果') + '</span>' +
+        '<span>' + (row ? ('更新于 ' + fmt(row.updated_at || row.created_at) + ' · <span class="xe-tag ok">真实云端 · content_bindings</span>') : '未绑定 · 不显示假照片') + '</span></div>' +
+        '<div class="xe-ops">' +
+          (row ? '<button type="button" data-xe-act="crystal-preview" data-no="' + i + '">预览</button>' : '') +
+          '<button type="button" data-xe-act="crystal-upload" data-no="' + i + '"' + (busy ? ' disabled' : '') + '>' + (row ? '替换' : '上传照片') + '</button>' +
+          (row ? '<button type="button" class="danger" data-xe-act="crystal-delete" data-no="' + i + '"' + (busy ? ' disabled' : '') + '>删除</button>' : '') +
+        '</div></div>';
+    }
+    return '<div class="xe-banner">A5 水晶球照片管理（1–' + maxNo + '）· <b>真实云端</b>（public.content_bindings + photos Storage；每个水晶球独立绑定）</div>' +
+      '<div class="xe-limits">每个水晶球对应独立编号槽位（水晶球 1 → 照片 1 …），互不共用；单张 ≤ 40MB（自动压缩至最长边 1600px）。</div>' +
+      '<div class="xe-status ' + (state.crystalError ? 'err' : '') + '" id="xe-crystal-status">' +
+        esc(state.crystalStatus || (state.crystalLoaded ? '水晶球 1–' + maxNo + ' 独立照片槽位' : '正在读取水晶球照片…')) + '</div>' +
+      '<div class="xe-list" id="xe-crystal-list">' + cards + '</div>';
+  }
+
   function renderRealPhotos() {
     var total = state.realPhotos.length;
     var pages = Math.max(1, Math.ceil(total / state.photoSize));
@@ -10341,7 +10986,8 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
     }).join('');
     if (!rows) rows = '<div class="xe-empty">' + (state.realPhotosLoading ? '正在从云端读取大厅照片…' : '大厅暂无照片，点击「上传照片」上传第一张。') + '</div>';
 
-    return '<div class="xe-banner">A5 大厅照片管理 · <b>真实云端</b>（public.photos + photos Storage；管理员 / 超级管理员可上传、替换、删除）</div>' +
+    return renderCrystalSection() +
+      '<div class="xe-banner">A5 大厅照片管理（礼物盒 1–20）· <b>真实云端</b>（public.photos + photos Storage；管理员 / 超级管理员可上传、替换、删除）</div>' +
       '<div class="xe-limits">大厅槽位：' + total + ' / ' + LIMITS.maxPhotos +
         ' · 单张 ≤ 40MB（自动压缩至最长边 1600px）· 格式：' + LIMITS.photoExts.join(' / ') + '</div>' +
       '<div class="xe-tools">' +
@@ -10406,6 +11052,20 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
   }
 
   function renderPreview() {
+    if (state.crystalPreview != null && realPhotoMode()) {
+      var cp = crystalRow(state.crystalPreview);
+      if (!cp || !cp.publicUrl) return '';
+      return '<div class="xe-modal"><div class="xe-modal-box">' +
+        '<b>水晶球 ' + esc(cp.object_no) + ' 照片预览（真实云端）</b>' +
+        '<img class="xe-preview-img" alt="水晶球云端照片预览" src="' + esc(cp.publicUrl || '') + '" />' +
+        '<div class="xe-kv"><span>绑定对象</span><span>crystal_ball #' + esc(cp.object_no) + '</span></div>' +
+        '<div class="xe-kv"><span>文件</span><span>' + esc(cp.file_name || '—') + '</span></div>' +
+        '<div class="xe-kv"><span>尺寸 / 类型</span><span>' + esc((cp.width || '—') + '×' + (cp.height || '—')) + ' · ' + esc(cp.mime || '—') + '</span></div>' +
+        '<div class="xe-kv"><span>上传者</span><span>' + esc(ownerLabel(cp.owner_id)) + '</span></div>' +
+        '<div class="xe-kv"><span>上传时间</span><span>' + fmt(cp.created_at) + '</span></div>' +
+        '<div class="xe-modal-acts"><button type="button" data-xe-act="preview-close">关闭预览</button></div>' +
+        '</div></div>';
+    }
     if (state.photoPreview == null) return '';
     if (realPhotoMode()) {
       var rp = state.realPhotos.filter(function (x) { return String(x.id) === String(state.photoPreview); })[0];
@@ -10441,7 +11101,395 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
     } catch (e) { return '未获取到播放器状态'; }
   }
 
+  /* ---------------- [P13] 铃铛音乐 / 公共音乐库：真实云端读取 / 上传 / 替换 / 删除 / 试听 ---------------- */
+  function validateRealMusicFile(file) {
+    if (!file) return { ok: false, error: '未选择文件' };
+    var ext = extOf(file.name), mime = String(file.type || '').toLowerCase(), size = Number(file.size || 0);
+    if (LIMITS.musicExts.indexOf(ext) < 0) return { ok: false, error: '格式不支持：.' + (ext || '未知') + '；仅允许 ' + LIMITS.musicExts.join('/') };
+    if (mime && LIMITS.musicMimes.indexOf(mime) < 0) return { ok: false, error: 'MIME 不支持：' + mime };
+    if (size <= 0) return { ok: false, error: '文件为空' };
+    if (size > 50 * 1048576) return { ok: false, error: '音乐文件超过 50MB 限制（当前 ' + fmtSize(size) + '）' };
+    return { ok: true, error: null };
+  }
+  function bellRow(no) {
+    var CB = CBmod();
+    return (CB && CB.get) ? CB.get('bell', no) : null;
+  }
+  function loadRealMusic(silent) {
+    var CB = CBmod(), CM = window.CLOUDMEDIA || {};
+    if (!realMusicMode() || !CM.listHallMusic) { state.realMusicLoading = false; render(); return Promise.resolve(); }
+    var seq = ++state.realMusicReq;
+    state.realMusicLoading = true;
+    if (!silent && state.active === 'music') render();
+    return Promise.all([CB.refresh('bell'), CM.listHallMusic()]).then(function (res) {
+      if (seq !== state.realMusicReq) return;
+      var br = res[0] || {}, tr = res[1] || {};
+      state.realMusicLoading = false;
+      state.bellCloudError = br.error || null;
+      state.trackCloudError = tr.error || null;
+      state.realMusic = tr.rows || [];
+      state.realMusicLoaded = true;
+      if (!tr.ok) {
+        setStatus('music', '读取云端音乐库失败：' + realMusicErrText(tr.error), true);
+      } else if (!silent) {
+        var active = tr.active;
+        setStatus('music', '已从云端加载 ' + state.realMusic.length + ' 首音乐 · 当前播放：' +
+          (active ? (active.file_name || '云端曲目') : '默认 Jingle Bells'), !!(br.error || tr.error));
+      }
+      if (state.active === 'music') render();
+    }).catch(function (e) {
+      if (seq !== state.realMusicReq) return;
+      state.realMusicLoading = false;
+      state.trackCloudError = e;
+      setStatus('music', '读取云端音乐库失败：' + realMusicErrText(e), true);
+      if (state.active === 'music') render();
+    });
+  }
+  function uploadBellMusic(file, no) {
+    var CB = CBmod();
+    if (!realMusicMode() || !CB || !CB.upload) {
+      setStatus('music', '无权限或云端媒体未启用：仅已通过审核的管理员 / 超级管理员可管理铃铛音乐', true);
+      render();
+      return;
+    }
+    var v = validateRealMusicFile(file);
+    if (!v.ok) { setStatus('music', '校验失败：' + v.error, true); render(); return; }
+    if (state.realMusicBusy) return;
+    state.realMusicBusy = true;
+    setStatus('music', '正在上传铃铛 ' + no + ' 的音乐到云端（content_bindings + Storage）…', false);
+    render();
+    CB.upload('bell', no, { blob: file, name: file.name, mime: file.type || 'audio/mpeg' }).then(function (r) {
+      state.realMusicBusy = false;
+      if (!r || !r.ok) {
+        setStatus('music', '铃铛 ' + no + ' 上传失败：' + bindingErrText(r && r.error), true);
+        render();
+        return;
+      }
+      setStatus('music', '铃铛 ' + no + ' 已保存到云端：' + (r.replaced ? '已替换旧音乐' : '新建独立绑定') +
+        (r.storageError ? '；旧文件清理失败：' + bindingErrText(r.storageError) : ''), !!r.storageError);
+      loadRealMusic(true);
+    }).catch(function (e) {
+      state.realMusicBusy = false;
+      setStatus('music', '铃铛 ' + no + ' 上传失败：' + bindingErrText(e), true);
+      render();
+    });
+  }
+  function deleteBellMusic(no) {
+    var CB = CBmod();
+    if (!realMusicMode() || !CB || !CB.remove) {
+      setStatus('music', '无权限：仅已通过审核的管理员 / 超级管理员可删除铃铛音乐', true);
+      render();
+      return;
+    }
+    if (state.realMusicBusy) return;
+    state.realMusicBusy = true;
+    setStatus('music', '正在删除铃铛 ' + no + ' 的音乐…', false);
+    render();
+    CB.remove('bell', no).then(function (r) {
+      state.realMusicBusy = false;
+      if (state.musicPreviewId === 'bell:' + no) stopMusicPreview();
+      if (!r || !r.ok) {
+        setStatus('music', '铃铛 ' + no + ' 删除失败：' + bindingErrText(r && r.error), true);
+        render();
+        return;
+      }
+      setStatus('music', r.storageError
+        ? '数据库绑定已删除，但 Storage 文件清理失败：' + bindingErrText(r.storageError)
+        : '已删除铃铛 ' + no + ' 的音乐（数据库 + Storage）', !!r.storageError);
+      loadRealMusic(true);
+    }).catch(function (e) {
+      state.realMusicBusy = false;
+      setStatus('music', '铃铛 ' + no + ' 删除失败：' + bindingErrText(e), true);
+      render();
+    });
+  }
+  function pickBellFile(no) {
+    if (!realMusicMode()) {
+      setStatus('music', '无权限：仅已通过审核的管理员 / 超级管理员可管理铃铛音乐', true);
+      render();
+      return;
+    }
+    if (state.realMusicBusy) { setStatus('music', '正在处理上一个音乐操作，请稍候…', false); render(); return; }
+    if (typeof document.createElement !== 'function') return;
+    var inp = document.createElement('input');
+    inp.type = 'file';
+    inp.accept = '.mp3,audio/mpeg,.wav,.ogg,.m4a,.aac,.flac,' + LIMITS.musicMimes.join(',');
+    inp.onchange = function () {
+      var file = inp.files && inp.files[0];
+      if (!file) return;
+      uploadBellMusic(file, Number(no));
+    };
+    if (inp.click) inp.click();
+  }
+  function uploadRealTrack(file) {
+    var CM = window.CLOUDMEDIA || {};
+    if (!realMusicMode() || !CM.uploadMusic) {
+      setStatus('music', '无权限或云端媒体未启用：仅已通过审核的管理员 / 超级管理员可上传音乐', true);
+      render();
+      return;
+    }
+    var v = validateRealMusicFile(file);
+    if (!v.ok) { setStatus('music', '校验失败：' + v.error, true); render(); return; }
+    if (state.realMusicBusy) return;
+    state.realMusicBusy = true;
+    setStatus('music', '正在上传音乐到云端音乐库（music_tracks + Storage）…', false);
+    render();
+    CM.uploadMusic({ blob: file, name: file.name, mime: file.type || 'audio/mpeg' }).then(function (r) {
+      if (!r || !r.ok) {
+        state.realMusicBusy = false;
+        setStatus('music', '上传音乐失败：' + realMusicErrText(r && r.error), true);
+        render();
+        return;
+      }
+      var name = file.name || '云端音乐';
+      if (r.id && CM.setActiveTrack) {
+        setStatus('music', '曲目已写入数据库，正在设为当前播放…', false);
+        render();
+        return CM.setActiveTrack(r.id).then(function (sr) {
+          state.realMusicBusy = false;
+          stopMusicPreview();
+          if (!sr || !sr.ok) {
+            setStatus('music', '曲目已上传到云端音乐库，但设为当前播放失败：' + realMusicErrText(sr && sr.error) + '（可在列表中点击「设为当前播放」重试）', true);
+          } else {
+            setStatus('music', '已上传并设为当前播放：' + name, false);
+          }
+          refreshMusicPlayer();
+          loadRealMusic(true);
+        });
+      }
+      state.realMusicBusy = false;
+      setStatus('music', '已上传到云端音乐库：' + name, false);
+      refreshMusicPlayer();
+      loadRealMusic(true);
+    }).catch(function (e) {
+      state.realMusicBusy = false;
+      setStatus('music', '上传音乐失败：' + realMusicErrText(e), true);
+      render();
+    });
+  }
+  function pickRealTrackFile() {
+    if (!realMusicMode()) {
+      setStatus('music', '无权限：仅已通过审核的管理员 / 超级管理员可上传音乐', true);
+      render();
+      return;
+    }
+    if (state.realMusicBusy) { setStatus('music', '正在处理上一个音乐操作，请稍候…', false); render(); return; }
+    if (typeof document.createElement !== 'function') return;
+    var inp = document.createElement('input');
+    inp.type = 'file';
+    inp.accept = '.mp3,audio/mpeg,.wav,.ogg,.m4a,.aac,.flac,' + LIMITS.musicMimes.join(',');
+    inp.onchange = function () {
+      var file = inp.files && inp.files[0];
+      if (!file) return;
+      uploadRealTrack(file);
+    };
+    if (inp.click) inp.click();
+  }
+  function activateRealTrack(id) {
+    var CM = window.CLOUDMEDIA || {};
+    if (!realMusicMode() || !CM.setActiveTrack) { setStatus('music', '无权限：仅已通过审核的管理员 / 超级管理员可切换当前播放', true); render(); return; }
+    if (state.realMusicBusy) return;
+    state.realMusicBusy = true;
+    setStatus('music', '正在切换当前播放歌曲…', false);
+    render();
+    CM.setActiveTrack(id).then(function (r) {
+      state.realMusicBusy = false;
+      if (!r || !r.ok) {
+        setStatus('music', '切换失败：' + realMusicErrText(r && r.error), true);
+        render();
+        return;
+      }
+      stopMusicPreview();
+      setStatus('music', '已切换全场当前播放歌曲，观众刷新后将播放该曲目', false);
+      refreshMusicPlayer();
+      loadRealMusic(true);
+    }).catch(function (e) {
+      state.realMusicBusy = false;
+      setStatus('music', '切换失败：' + realMusicErrText(e), true);
+      render();
+    });
+  }
+  function clearActiveTrackReal() {
+    var CM = window.CLOUDMEDIA || {};
+    if (!realMusicMode() || !CM.clearActiveTrack) { setStatus('music', '无权限：仅已通过审核的管理员 / 超级管理员可恢复默认播放', true); render(); return; }
+    if (state.realMusicBusy) return;
+    state.realMusicBusy = true;
+    setStatus('music', '正在恢复默认播放歌曲 Jingle Bells…', false);
+    render();
+    CM.clearActiveTrack().then(function (r) {
+      state.realMusicBusy = false;
+      if (!r || !r.ok) {
+        setStatus('music', '恢复默认播放失败：' + realMusicErrText(r && r.error), true);
+        render();
+        return;
+      }
+      stopMusicPreview();
+      setStatus('music', '已恢复默认播放歌曲 Jingle Bells（music_tracks.is_active 已清空）', false);
+      refreshMusicPlayer();
+      loadRealMusic(true);
+    }).catch(function (e) {
+      state.realMusicBusy = false;
+      setStatus('music', '恢复默认播放失败：' + realMusicErrText(e), true);
+      render();
+    });
+  }
+  function deleteRealTrack(id) {
+    var CM = window.CLOUDMEDIA || {};
+    if (!realMusicMode() || !CM.removeMusicTrack) { setStatus('music', '无权限', true); render(); return; }
+    if (state.realMusicBusy) return;
+    state.realMusicBusy = true;
+    setStatus('music', '正在删除云端曲目…', false);
+    render();
+    CM.removeMusicTrack(id).then(function (r) {
+      state.realMusicBusy = false;
+      if (state.musicPreviewId === 'track:' + id) stopMusicPreview();
+      if (!r || !r.ok) {
+        setStatus('music', '删除曲目失败：' + realMusicErrText(r && r.error), true);
+        render();
+        return;
+      }
+      setStatus('music', r.storageError
+        ? '数据库记录已删除，但 Storage 文件清理失败：' + realMusicErrText(r.storageError)
+        : '已删除云端曲目（music_tracks + Storage）', !!r.storageError);
+      refreshMusicPlayer();
+      loadRealMusic(true);
+    }).catch(function (e) {
+      state.realMusicBusy = false;
+      setStatus('music', '删除曲目失败：' + realMusicErrText(e), true);
+      render();
+    });
+  }
+  function toggleRealMusicPreview(previewKey, url, label) {
+    if (state.musicPreviewId === previewKey && state.musicPreviewAudio) {
+      stopMusicPreview();
+      setStatus('music', '已停止试听：' + label, false);
+      render();
+      return;
+    }
+    stopMusicPreview();
+    if (!url) { setStatus('music', '该内容没有可试听的云端文件', true); render(); return; }
+    var A = window.Audio;
+    if (typeof A !== 'function') { setStatus('music', '当前环境不支持音频试听', true); render(); return; }
+    try {
+      var a = new A(url);
+      a.preload = 'auto';
+      a.volume = 0.86;
+      state.musicPreviewAudio = a;
+      state.musicPreviewId = previewKey;
+      a.onended = function () {
+        if (state.musicPreviewAudio === a) {
+          state.musicPreviewAudio = null; state.musicPreviewId = null;
+          setStatus('music', '试听结束：' + label, false);
+          render();
+        }
+      };
+      var pr = a.play();
+      if (pr && typeof pr.catch === 'function') {
+        pr.catch(function () {
+          if (state.musicPreviewAudio === a) {
+            state.musicPreviewAudio = null; state.musicPreviewId = null;
+            setStatus('music', '浏览器阻止了试听播放，请再次点击「试听」', true);
+            render();
+          }
+        });
+      }
+      setStatus('music', '正在试听（真实云端）：' + label, false);
+      render();
+    } catch (e) {
+      stopMusicPreview();
+      setStatus('music', '试听失败：' + (e.message || e), true);
+      render();
+    }
+  }
+
+  function renderRealMusic() {
+    var CB = CBmod();
+    var maxNo = (CB && CB.MAX_NO) || 6;
+    var busy = state.realMusicBusy || state.realMusicLoading;
+    var bellCards = '';
+    for (var i = 1; i <= maxNo; i++) {
+      var br = bellRow(i);
+      bellCards += '<div class="xe-row" data-bell-card="' + i + '">' +
+        '<div class="xe-thumb music">♪</div>' +
+        '<div class="xe-meta"><b>铃铛 ' + i + ' ' + (br ? '<span class="xe-tag ok">已配置</span>' : '<span class="xe-tag">未配置</span>') + '</b>' +
+        '<span>' + (br
+          ? esc(br.file_name || ('bell-' + i)) + ' · 上传者 ' + esc(ownerLabel(br.owner_id)) + ' · ' + fmt(br.updated_at || br.created_at)
+          : '尚无独立音乐；前台点击该铃铛不播放任何演示音频') + '</span>' +
+        '<span>' + (br ? '<span class="xe-tag ok">真实云端 · content_bindings</span>' : '未绑定 · 保持原有外观') + '</span></div>' +
+        '<div class="xe-ops">' +
+          (br ? '<button type="button" data-xe-act="music-preview" data-id="bell:' + i + '">' + (state.musicPreviewId === 'bell:' + i ? '停止试听' : '试听') + '</button>' : '') +
+          '<button type="button" data-xe-act="bell-upload" data-no="' + i + '"' + (busy ? ' disabled' : '') + '>' + (br ? '替换' : '上传音乐') + '</button>' +
+          (br ? '<button type="button" class="danger" data-xe-act="bell-delete" data-no="' + i + '"' + (busy ? ' disabled' : '') + '>删除</button>' : '') +
+        '</div></div>';
+    }
+    var bellNotice = state.bellCloudError
+      ? '<div class="xe-status err">铃铛绑定读取失败：' + esc(bindingErrText(state.bellCloudError)) + '</div>'
+      : '';
+    var trackNotice = state.trackCloudError
+      ? '<div class="xe-status err">云端音乐库读取失败：' + esc(realMusicErrText(state.trackCloudError)) + '</div>'
+      : '';
+
+    var activeTrack = null;
+    for (var a = 0; a < state.realMusic.length; a++) { if (state.realMusic[a].is_active) { activeTrack = state.realMusic[a]; break; } }
+    var total = state.realMusic.length;
+    var pages = Math.max(1, Math.ceil(total / state.musicSize));
+    if (state.musicPage > pages) state.musicPage = pages;
+    var list = state.realMusic.slice((state.musicPage - 1) * state.musicSize, state.musicPage * state.musicSize);
+    var trackRows = list.map(function (m) {
+      var name = m.file_name || ('曲目 ' + m.id);
+      var activeBtn = m.is_active
+        ? '<button type="button" disabled>当前播放中</button>'
+        : '<button type="button" data-xe-act="music-activate" data-id="' + esc(m.id) + '"' + (busy ? ' disabled' : '') + '>设为当前播放</button>';
+      return '<div class="xe-row">' +
+        '<div class="xe-thumb music">♪</div>' +
+        '<div class="xe-meta"><b>' + esc(name) + (m.is_active ? ' <span class="xe-tag ok">全场当前播放</span>' : '') + '</b>' +
+          '<span>' + esc(m.mime || '音频') + ' · 上传者 ' + esc(ownerLabel(m.owner_id)) + ' · ' + fmt(m.created_at) + '</span>' +
+          '<span><span class="xe-tag ok">真实云端 · music_tracks</span></span></div>' +
+        '<div class="xe-ops">' +
+          '<button type="button" data-xe-act="music-preview" data-id="track:' + esc(m.id) + '">' + (state.musicPreviewId === 'track:' + m.id ? '停止试听' : '试听') + '</button>' +
+          activeBtn +
+          '<button type="button" class="danger" data-xe-act="music-delete" data-id="' + esc(m.id) + '"' + (busy ? ' disabled' : '') + '>删除</button>' +
+        '</div></div>';
+    }).join('');
+    if (!trackRows) {
+      trackRows = '<div class="xe-empty">' + (state.realMusicLoading ? '正在从云端读取音乐库…' : '云端音乐库为空；前台默认播放内置 Jingle Bells') + '</div>';
+    }
+
+    return '<div class="xe-banner">A6 音乐管理 · <b>真实云端</b>（铃铛绑定 public.content_bindings + music/music Storage；公共音乐库 public.music_tracks + music Storage）</div>' +
+      '<div class="xe-limits">单曲 ≤ 50MB · 格式：' + LIMITS.musicExts.join(' / ') +
+        ' · 当前播放器：<b>' + esc(currentTrack()) + '</b></div>' +
+      '<div class="xe-banner">铃铛独立音乐（1–' + maxNo + '）· 每个铃铛独立绑定，互不共用</div>' +
+      bellNotice +
+      '<div class="xe-list" id="xe-bell-list">' + bellCards + '</div>' +
+      '<div class="xe-banner">公共音乐库（music_tracks）· 当前播放：<b>' + esc(activeTrack ? (activeTrack.file_name || '云端曲目') : 'Jingle Bells（内置默认）') + '</b></div>' +
+      trackNotice +
+      '<div class="xe-tools">' +
+        '<button type="button" class="xe-btn primary" data-xe-act="music-upload"' + (busy ? ' disabled' : '') + '>上传音乐（真实云端，并设为当前播放）</button>' +
+        '<button type="button" class="xe-btn" data-xe-act="music-default"' + (busy || !activeTrack ? ' disabled' : '') + '>恢复默认播放（真实云端）</button>' +
+        '<button type="button" class="xe-btn" data-xe-act="music-refresh"' + (state.realMusicLoading ? ' disabled' : '') + '>刷新列表</button>' +
+      '</div>' +
+      '<div class="xe-status ' + (state.musicError ? 'err' : '') + '" id="xe-music-status">' +
+        esc(state.musicStatus || '仅已通过审核的管理员 / 超级管理员可操作；所有变更写入 Supabase 并受 RLS 校验。') + '</div>' +
+      '<div class="xe-list" id="xe-track-list">' + trackRows + '</div>' +
+      '<div class="xe-pager">' +
+        '<button type="button" data-xe-act="music-prev"' + (state.musicPage <= 1 ? ' disabled' : '') + '>上一页</button>' +
+        '<span>第 ' + state.musicPage + ' / ' + pages + ' 页 · 共 ' + total + ' 首</span>' +
+        '<button type="button" data-xe-act="music-next"' + (state.musicPage >= pages ? ' disabled' : '') + '>下一页</button>' +
+      '</div>' + renderConfirm();
+  }
+
   function renderMusic() {
+    if (realMusicMode()) return renderRealMusic();
+    if (cloudMode()) {
+      var cv = viewerInfo();
+      if (!cv.ok) {
+        return '<div class="xe-banner">A6 音乐管理 · <b>云端权限提示</b></div>' +
+          '<div class="xe-status err" id="xe-music-status">无权限：仅已通过审核的管理员 / 超级管理员可管理铃铛音乐与公共音乐库。当前账号：' +
+          esc((cv.role || 'user') + ' / ' + (cv.status || 'guest')) + '。</div>' + renderConfirm();
+      }
+      return '<div class="xe-banner">A6 音乐管理 · <b>云端媒体尚未启用</b></div>' +
+        '<div class="xe-status err" id="xe-music-status">云端媒体未就绪或 CONTENTBINDINGS 未加载：请刷新页面或重新登录后再试（未展示 MOCK 假数据）。</div>' + renderConfirm();
+    }
     var total = MOCK_MUSIC.length;
     var pages = Math.max(1, Math.ceil(total / state.musicSize));
     if (state.musicPage > pages) state.musicPage = pages;
@@ -10573,6 +11621,56 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
   function renderConfirm() {
     var c = state.confirm;
     if (!c) return '';
+    if (c.kind === 'crystal-photo') {
+      return '<div class="xe-modal"><div class="xe-modal-box">' +
+        '<b>确认删除水晶球照片（真实云端）</b>' +
+        '<p>确定删除「' + esc(c.label || '') + '」吗？</p>' +
+        '<p>将同时删除 Supabase <b>public.content_bindings</b> 中 <b>crystal_ball #' + esc(c.key) + '</b> 的绑定记录与 photos Storage 文件；该水晶球将恢复为未配置的原有装饰效果。</p>' +
+        '<div class="xe-modal-acts">' +
+        '<button type="button" data-xe-act="confirm-cancel">取消</button>' +
+        '<button type="button" class="danger" data-xe-act="confirm-ok">确认删除（真实云端）</button>' +
+        '</div></div></div>';
+    }
+    if (c.kind === 'bell-music') {
+      return '<div class="xe-modal"><div class="xe-modal-box">' +
+        '<b>确认删除铃铛音乐（真实云端）</b>' +
+        '<p>确定删除「' + esc(c.label || '') + '」吗？</p>' +
+        '<p>将同时删除 Supabase <b>public.content_bindings</b> 中 <b>bell #' + esc(c.key) + '</b> 的绑定记录与 music Storage 文件；该铃铛前台将恢复为不播放任何音乐。</p>' +
+        '<div class="xe-modal-acts">' +
+        '<button type="button" data-xe-act="confirm-cancel">取消</button>' +
+        '<button type="button" class="danger" data-xe-act="confirm-ok">确认删除（真实云端）</button>' +
+        '</div></div></div>';
+    }
+    if (c.kind === 'track-real') {
+      return '<div class="xe-modal"><div class="xe-modal-box">' +
+        '<b>确认删除云端曲目（真实云端）</b>' +
+        '<p>确定删除「' + esc(c.label || '') + '」吗？</p>' +
+        '<p>将同时删除 Supabase <b>public.music_tracks</b> 记录与 music Storage 文件；若它是当前播放曲目，全场将回退到默认 Jingle Bells。</p>' +
+        '<div class="xe-modal-acts">' +
+        '<button type="button" data-xe-act="confirm-cancel">取消</button>' +
+        '<button type="button" class="danger" data-xe-act="confirm-ok">确认删除（真实云端）</button>' +
+        '</div></div></div>';
+    }
+    if (c.kind === 'switch-real') {
+      return '<div class="xe-modal"><div class="xe-modal-box">' +
+        '<b>确认切换当前播放歌曲（真实云端）</b>' +
+        '<p>确定将全场当前播放歌曲切换为「' + esc(c.label || '') + '」吗？</p>' +
+        '<p>将调用云端 <b>set_active_track</b> 写入 <b>music_tracks.is_active</b>；观众刷新页面或重新打开后将播放该曲目。</p>' +
+        '<div class="xe-modal-acts">' +
+        '<button type="button" data-xe-act="confirm-cancel">取消</button>' +
+        '<button type="button" class="danger" data-xe-act="confirm-ok">确认切换（真实云端）</button>' +
+        '</div></div></div>';
+    }
+    if (c.kind === 'default-real') {
+      return '<div class="xe-modal"><div class="xe-modal-box">' +
+        '<b>确认恢复默认播放歌曲（真实云端）</b>' +
+        '<p>确定清除云端当前播放曲目并恢复为默认播放歌曲「Jingle Bells」吗？</p>' +
+        '<p>将调用 <b>admin_clear_active_track</b> 清空 <b>music_tracks.is_active</b>；观众刷新后将播放内置默认曲目。</p>' +
+        '<div class="xe-modal-acts">' +
+        '<button type="button" data-xe-act="confirm-cancel">取消</button>' +
+        '<button type="button" class="danger" data-xe-act="confirm-ok">确认恢复默认（真实云端）</button>' +
+        '</div></div></div>';
+    }
     if (c.kind === 'photo-real') {
       return '<div class="xe-modal"><div class="xe-modal-box">' +
         '<b>确认删除大厅照片（真实云端）</b>' +
@@ -10623,9 +11721,12 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
   function render() {
     var view = $('xe-view');
     if (!view) return;
-    var realNow = state.active === 'photos' && realPhotoMode();
+    var realPhotoNow = state.active === 'photos' && realPhotoMode();
+    var realMusicNow = state.active === 'music' && realMusicMode();
+    var realNow = realPhotoNow || realMusicNow;
     var title = $('xe-title');
-    if (title) title.textContent = realNow ? '照片管理（A5 · 真实云端）' : (TITLES[state.active] || '扩展管理');
+    if (title) title.textContent = realPhotoNow ? '照片管理（A5 · 真实云端）' :
+      (realMusicNow ? '音乐管理（A6 · 真实云端）' : (TITLES[state.active] || '扩展管理'));
     var badge = $('xe-badge');
     if (badge) {
       badge.textContent = realNow ? '真实云端 · Supabase 已连接' : 'MOCK 数据 · 真实写入已关闭';
@@ -10690,6 +11791,7 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
   function handleAction(act, el) {
     var slot = el && el.getAttribute ? el.getAttribute('data-slot') : null;
     var id = el && el.getAttribute ? el.getAttribute('data-id') : null;
+    var no = el && el.getAttribute ? el.getAttribute('data-no') : null;
     if (act === 'photo-refresh') {
       ensureCloudMedia();
       if (realPhotoMode()) { state.realPhotosLoaded = false; loadRealPhotos(false); return; }
@@ -10704,9 +11806,10 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
     else if (act === 'photo-next') { state.photoPage += 1; render(); }
     else if (act === 'photo-preview') {
       state.photoPreview = (realPhotoMode() && id != null) ? id : Number(slot);
+      state.crystalPreview = null;
       render();
     }
-    else if (act === 'preview-close') { state.photoPreview = null; render(); }
+    else if (act === 'preview-close') { state.photoPreview = null; state.crystalPreview = null; render(); }
     else if (act === 'photo-replace') {
       if (realPhotoMode()) { pickRealPhotoFile(Number(slot)); return; }
       if (cloudMode()) { setStatus('photo', '无权限：仅已通过审核的管理员 / 超级管理员可替换大厅照片', true); render(); }
@@ -10751,21 +11854,98 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
         if (inp.click) inp.click();
       }
     }
-    else if (act === 'music-refresh') { setStatus('music', 'MOCK 曲目列表已刷新（未请求云端）'); render(); }
+    else if (act === 'crystal-upload' || act === 'crystal-replace') {
+      ensureCloudMedia();
+      if (realPhotoMode()) { pickCrystalFile(Number(no)); return; }
+      state.crystalError = true;
+      state.crystalStatus = '无权限：仅已通过审核的管理员 / 超级管理员可管理水晶球照片';
+      render();
+    }
+    else if (act === 'crystal-delete') {
+      ensureCloudMedia();
+      if (realPhotoMode()) {
+        var cpr = crystalRow(Number(no));
+        if (!cpr) return;
+        state.confirm = { kind: 'crystal-photo', key: Number(no), label: '水晶球 ' + no + ' · ' + (cpr.file_name || 'crystal-' + no) };
+        render();
+        return;
+      }
+      state.crystalError = true;
+      state.crystalStatus = '无权限：仅已通过审核的管理员 / 超级管理员可删除水晶球照片';
+      render();
+    }
+    else if (act === 'crystal-preview') {
+      state.crystalPreview = Number(no);
+      state.photoPreview = null;
+      render();
+    }
+    else if (act === 'bell-upload') {
+      ensureCloudMedia();
+      pickBellFile(Number(no));
+    }
+    else if (act === 'bell-delete') {
+      ensureCloudMedia();
+      if (!realMusicMode()) { setStatus('music', '无权限：仅已通过审核的管理员 / 超级管理员可删除铃铛音乐', true); render(); return; }
+      var bd = bellRow(Number(no));
+      if (!bd) return;
+      state.confirm = { kind: 'bell-music', key: Number(no), label: '铃铛 ' + no + ' · ' + (bd.file_name || ('bell-' + no)) };
+      render();
+    }
+    else if (act === 'music-refresh') {
+      ensureCloudMedia();
+      if (realMusicMode()) { state.realMusicLoaded = false; loadRealMusic(false); return; }
+      if (cloudMode()) {
+        setStatus('music', viewerInfo().ok ? '云端媒体尚未就绪，请刷新页面或重新登录' : '无权限：仅已通过审核的管理员 / 超级管理员可管理音乐', true);
+        render();
+        return;
+      }
+      setStatus('music', 'MOCK 曲目列表已刷新（未请求云端）'); render();
+    }
     else if (act === 'music-prev') { state.musicPage = Math.max(1, state.musicPage - 1); render(); }
     else if (act === 'music-next') { state.musicPage += 1; render(); }
     else if (act === 'music-preview') {
+      ensureCloudMedia();
+      if (realMusicMode()) {
+        var pid = String(id || '');
+        if (pid.indexOf('bell:') === 0) {
+          var bno = Number(pid.slice(5));
+          var bRow = bellRow(bno);
+          toggleRealMusicPreview(pid, bRow && bRow.publicUrl, '铃铛 ' + bno + ' · ' + ((bRow && bRow.file_name) || '未命名音乐'));
+        } else if (pid.indexOf('track:') === 0) {
+          var tid = pid.slice(6);
+          var tr = state.realMusic.filter(function (x) { return String(x.id) === String(tid); })[0];
+          toggleRealMusicPreview(pid, tr && tr.publicUrl, (tr && tr.file_name) || '云端曲目');
+        }
+        return;
+      }
       var m = MOCK_MUSIC.filter(function (x) { return x.id === id; })[0];
       setStatus('music', m ? '播放预览入口（MOCK）：' + m.title + '；本阶段不加载音频、不改动播放器。' : '曲目不存在', !m);
       render();
     }
     else if (act === 'music-delete') {
+      ensureCloudMedia();
+      if (realMusicMode()) {
+        var trd = state.realMusic.filter(function (x) { return String(x.id) === String(id); })[0];
+        if (!trd) return;
+        state.confirm = { kind: 'track-real', key: id, label: '曲目 ' + (trd.file_name || trd.id) };
+        render();
+        return;
+      }
       var mm = MOCK_MUSIC.filter(function (x) { return x.id === id; })[0];
       if (!mm) return;
       state.confirm = { kind: 'music', key: id, label: '曲目 ' + mm.title };
       render();
     }
     else if (act === 'music-activate') {
+      ensureCloudMedia();
+      if (realMusicMode()) {
+        var tra = state.realMusic.filter(function (x) { return String(x.id) === String(id); })[0];
+        if (!tra) { setStatus('music', '曲目不存在或已删除', true); render(); return; }
+        if (tra.is_active) { setStatus('music', '该曲目已是当前播放歌曲', false); render(); return; }
+        state.confirm = { kind: 'switch-real', key: tra.id, label: tra.file_name || '云端曲目' };
+        render();
+        return;
+      }
       var ma = MOCK_MUSIC.filter(function (x) { return x.id === id; })[0];
       if (!ma) { setStatus('music', '曲目不存在或已删除（MOCK）', true); render(); return; }
       if (!viewerInfo().ok) {
@@ -10778,6 +11958,14 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
       render();
     }
     else if (act === 'music-default') {
+      ensureCloudMedia();
+      if (realMusicMode()) {
+        var hasActive = state.realMusic.some(function (x) { return x.is_active; });
+        if (!hasActive) { setStatus('music', '当前已是默认播放歌曲 Jingle Bells', false); render(); return; }
+        state.confirm = { kind: 'default-real', key: 'default', label: 'Jingle Bells（内置默认）' };
+        render();
+        return;
+      }
       if (!viewerInfo().ok) {
         setStatus('music', '无权限：仅已通过审核的管理员可恢复默认播放歌曲（MOCK）', true); render(); return;
       }
@@ -10788,6 +11976,13 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
       render();
     }
     else if (act === 'music-upload') {
+      ensureCloudMedia();
+      if (realMusicMode()) { pickRealTrackFile(); return; }
+      if (cloudMode()) {
+        setStatus('music', viewerInfo().ok ? '云端媒体尚未就绪，请刷新页面或重新登录' : '无权限：仅已通过审核的管理员 / 超级管理员可上传音乐', true);
+        render();
+        return;
+      }
       setStatus('music', '上传入口（MOCK）：仅做本地大小/格式校验，真实上传保持关闭。', false);
       render();
       if (typeof document.createElement === 'function') {
@@ -10812,6 +12007,35 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
     else if (act === 'confirm-cancel') { state.confirm = null; render(); }
     else if (act === 'confirm-ok') {
       var c = state.confirm;
+      if (c && c.kind === 'crystal-photo') {
+        var cno = Number(c.key);
+        state.confirm = null;
+        deleteCrystalPhoto(cno);
+        return;
+      }
+      if (c && c.kind === 'bell-music') {
+        var bno2 = Number(c.key);
+        state.confirm = null;
+        deleteBellMusic(bno2);
+        return;
+      }
+      if (c && c.kind === 'track-real') {
+        var tid2 = c.key;
+        state.confirm = null;
+        deleteRealTrack(tid2);
+        return;
+      }
+      if (c && c.kind === 'switch-real') {
+        var tid3 = c.key;
+        state.confirm = null;
+        activateRealTrack(tid3);
+        return;
+      }
+      if (c && c.kind === 'default-real') {
+        state.confirm = null;
+        clearActiveTrackReal();
+        return;
+      }
       if (c && c.kind === 'photo-real') {
         var dslot = Number(c.key);
         state.confirm = null;
@@ -10971,6 +12195,8 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
     state.active = key;
     state.confirm = null;
     state.photoPreview = null;
+    state.crystalPreview = null;
+    stopMusicPreview();
     var side = q('.xb-side');
     if (side && side.querySelectorAll) {
       Array.prototype.forEach.call(side.querySelectorAll('[data-xe]'), function (n) {
@@ -10984,6 +12210,14 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
       ensureCloudMedia();
       if (realPhotoMode()) {
         if (!state.realPhotosLoaded) loadRealPhotos(false);
+        else render();
+        return;
+      }
+    }
+    if (key === 'music' && cloudMode() && viewerInfo().ok) {
+      ensureCloudMedia();
+      if (realMusicMode()) {
+        if (!state.realMusicLoaded) loadRealMusic(false);
         else render();
         return;
       }
@@ -16007,8 +17241,41 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
       return false;
     }
   }
-  function chooseBellTrack() {
+  /* [P13] 水晶球 / 铃铛独立编号绑定：编号 = 挂饰索引 + 1（ball#0 -> 1，bell#0 -> 1），
+   * 绑定关系存云端 public.content_bindings（CONTENTBINDINGS 模块只读缓存）。 */
+  function ornNumber(orn) {
+    var m = /#(\d+)$/.exec((orn && orn.id) || '');
+    return m ? (parseInt(m[1], 10) + 1) : 0;
+  }
+  function bindingsApi() {
+    var CB = window.CONTENTBINDINGS;
+    return (CB && typeof CB.get === 'function') ? CB : null;
+  }
+  function boundCrystalPhoto(orn) {
+    var CB = bindingsApi();
+    if (!CB) return null;
+    var no = ornNumber(orn);
+    var row = CB.get('crystal_ball', no);
+    if (!row || !row.publicUrl) return null;
+    var w = Number(row.width) || 0, h = Number(row.height) || 0;
+    return {
+      slot: 'crystal#' + no, url: row.publicUrl,
+      name: row.file_name || ('水晶球 ' + no), w: w, h: h,
+      aspect: (w > 0 && h > 0) ? clamp(w / h, 0.68, 1.60) : 1.3333, bound: true, object_no: no
+    };
+  }
+  function chooseBellTrack(orn) {
     var bell = S.bell;
+    /* [P13] 生产路径（CONTENTBINDINGS 已加载）：严格按铃铛编号读取独立绑定音乐；
+     * 未配置就是未配置，不回退到公共曲目轮换 / 当前播放器，不播放演示音频。 */
+    var CB = bindingsApi();
+    if (CB) {
+      var no = ornNumber(orn);
+      var row = CB.get('bell', no);
+      if (!row || !row.publicUrl) return { url: '', name: '', start: 0, source: 'none' };
+      return { url: row.publicUrl, name: row.file_name || ('铃铛 ' + no + ' 音乐'), start: 0, source: 'binding' };
+    }
+    /* 兼容旧测试 / 无绑定模块的降级路径（仅历史逻辑，生产构建始终加载 CONTENTBINDINGS） */
     if (bell.tracks && bell.tracks.length) {
       var t = bell.tracks[bell.trackCursor % bell.tracks.length];
       bell.trackCursor = (bell.trackCursor + 1) % bell.tracks.length;
@@ -16106,11 +17373,12 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
     if (bell.audio || bell.playing) stopBellClip({ keepOriginalPause: true });
     bell.ghostId = ''; bell.ghostUntil = 0;
     bell.feedback = ''; bell.feedbackUntil = 0;
-    if (!bell.tracksLoaded) loadPublicTracks(false);
-    var track = chooseBellTrack();
+    var CBb = bindingsApi();
+    if (!CBb && !bell.tracksLoaded) loadPublicTracks(false);
+    var track = chooseBellTrack(orn);
     if (!track || !track.url) {
       restoreOriginalAfterBell();
-      bellSoftEmpty(orn, '铃声轻响 · 暂时没有可播放的歌曲', now);
+      bellSoftEmpty(orn, CBb ? ('铃铛 ' + ornNumber(orn) + ' 还没有配置音乐') : '铃声轻响 · 暂时没有可播放的歌曲', now);
       return false;
     }
     /* 先构造音频，再暂停原播放器：构造失败时不打扰正在播放的原曲 */
@@ -16279,6 +17547,26 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
     c.openedAt = now;
     c.viewerOpened = false;
     c.feedback = ''; c.feedbackUntil = 0;
+    /* [P13] CONTENTBINDINGS 已加载：每个水晶球只读取自己编号绑定的云端照片；
+     * 未配置的水晶球保持空状态（原有装饰效果），不再复用礼物盒照片 / 按下标取模。 */
+    var CB = bindingsApi();
+    if (CB) {
+      var bound = boundCrystalPhoto(orn);
+      if (!bound) {
+        c.phase = 'empty'; c.photo = null; c.slot = ''; c.amount = 0; c.rect = null;
+        c.emptyUntil = now + 2.4;
+        setA11y('水晶球 ' + ornNumber(orn) + ' 里还没有照片');
+        return;
+      }
+      c.photo = bound;
+      c.slot = bound.slot;
+      c.phase = 'opening';
+      c.amount = S.reduced ? 1 : 0;
+      if (S.reduced) c.phase = 'open';
+      c.rect = crystalCardRect(c.photo, orn);
+      setA11y('已打开水晶球 ' + ornNumber(orn) + ' 的照片，轻触照片可放大查看');
+      return;
+    }
     if (!list.length) {
       c.phase = 'empty'; c.photo = null; c.slot = ''; c.amount = 0; c.rect = null;
       c.emptyUntil = now + 2.4;
@@ -16311,13 +17599,26 @@ window.__SUPABASE__ = {"url": "https://ggoxakzsxufmihalwlnd.supabase.co", "anonK
     var c = S.crystal;
     if (!c.ornId || !c.photo || (c.phase !== 'open' && c.phase !== 'opening')) return false;
     var PV = window.PHOTOVIEWER;
-    if (!PV || typeof PV.openGiftSlot !== 'function') {
-      c.feedback = '照片查看器暂不可用'; c.feedbackUntil = nowSec() + 2.2;
-      setA11y('照片查看器暂不可用');
-      return false;
-    }
     var opened = false;
-    try { opened = PV.openGiftSlot(c.photo.slot); } catch (err) { opened = false; }
+    if (c.photo.bound) {
+      if (!PV || typeof PV.open !== 'function') {
+        c.feedback = '照片查看器暂不可用'; c.feedbackUntil = nowSec() + 2.2;
+        setA11y('照片查看器暂不可用');
+        return false;
+      }
+      var bItem = {
+        id: c.photo.slot, slot: c.photo.slot, src: c.photo.url, name: c.photo.name,
+        width: c.photo.w || 0, height: c.photo.h || 0
+      };
+      try { opened = PV.open({ items: [bItem], index: 0, source: 'crystal' }); } catch (err) { opened = false; }
+    } else {
+      if (!PV || typeof PV.openGiftSlot !== 'function') {
+        c.feedback = '照片查看器暂不可用'; c.feedbackUntil = nowSec() + 2.2;
+        setA11y('照片查看器暂不可用');
+        return false;
+      }
+      try { opened = PV.openGiftSlot(c.photo.slot); } catch (err2) { opened = false; }
+    }
     if (opened === false) {
       c.feedback = '这张照片暂时无法打开'; c.feedbackUntil = nowSec() + 2.2;
       setA11y('这张照片暂时无法打开');
